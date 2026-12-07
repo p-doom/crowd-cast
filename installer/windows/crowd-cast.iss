@@ -1,12 +1,15 @@
 ; Inno Setup script for the crowd-cast Windows agent.
 ;
-; Per-user install (no admin / UAC): the agent stores its config under %APPDATA%,
-; autostarts via the HKCU Run key, and fetches OBS at runtime, so nothing needs
-; machine-wide privileges.
+; Per-user install (no admin / UAC): the agent stores its config under %APPDATA%
+; and autostarts via the HKCU Run key, so nothing needs machine-wide privileges.
 ;
 ; Build with scripts/build-windows-installer.ps1, which compiles the release
-; binary and passes the version + source path in via /D defines:
-;   ISCC /DAppVersion=1.0.3 /DAppVersionInfo=1.0.3.0 /DSourceExe=<path> crowd-cast.iss
+; binary, stages it with WinSparkle.dll and the OBS runtime in one folder, and
+; passes the version + that folder in via /D defines:
+;   ISCC /DAppVersion=1.0.3 /DAppVersionInfo=1.0.3.0 /DSourceDir=<payload> crowd-cast.iss
+; With -Sign it also passes /DSIGN and the crowdcastsign sign tool (/S), so ISCC
+; signs the uninstaller (also Setup's temporary self-copy) and the setup. Smart
+; App Control blocks those unless they are signed too (PDOOM-1913).
 
 #ifndef AppVersion
 #define AppVersion "0.0.0-dev"
@@ -15,7 +18,7 @@
 #define AppVersionInfo "0.0.0.0"
 #endif
 #ifndef SourceDir
-#define SourceDir "..\..\target\release"
+#define SourceDir "..\..\dist\payload"
 #endif
 
 #define AppName "crowd-cast"
@@ -53,22 +56,24 @@ UninstallDisplayName={#AppName}
 WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
+#ifdef SIGN
+SignTool=crowdcastsign
+#endif
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "{#SourceDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
-; obs.dll is a small loader the agent links against; it must be present for the
-; process to start. On first launch the bootstrapper downloads the full OBS
-; runtime (data\, obs-plugins\, codec DLLs) into {app} AND replaces this loader
-; with the real ~1 MB obs.dll. Use onlyifdoesntexist so a reinstall does not
-; clobber that real DLL back to the stub — bootstrap is skipped once the runtime
-; exists, so the stub would then fail to load OBS.
-Source: "{#SourceDir}\obs.dll"; DestDir: "{app}"; Flags: onlyifdoesntexist
-; WinSparkle auto-updater runtime, loaded dynamically at startup. Static (not
-; replaced at runtime), so refresh it on every install/update.
-Source: "{#SourceDir}\WinSparkle.dll"; DestDir: "{app}"; Flags: ignoreversion
+; Everything in the staged payload: the agent, WinSparkle.dll (auto-updater) and
+; the OBS runtime (obs.dll, codec DLLs, data\, obs-plugins\). The runtime used to
+; be downloaded on first launch; shipping it lets every binary carry our signature,
+; which Smart App Control requires (PDOOM-1913). ignoreversion so an update also
+; replaces a runtime an older version downloaded.
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Licenses: OBS is GPL, so its license and a notice saying where its source is
+; (attached to every Windows release by the release workflow) ship with it.
+Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\..\LICENSE.md"; DestDir: "{app}\licenses"; DestName: "crowd-cast-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 ; Start Menu shortcut placed directly under Programs at the SAME path the agent
@@ -99,6 +104,6 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#AppExe}"; \
     Flags: runhidden; RunOnceId: "StopAgent"
 
 [UninstallDelete]
-; The OBS runtime is downloaded into {app} on first launch (not tracked by the
-; installer), so remove the whole install directory on uninstall.
+; OBS writes config and caches into {app} at runtime, and installs from before the
+; runtime was bundled downloaded it there, so remove the whole install directory.
 Type: filesandordirs; Name: "{app}"

@@ -115,29 +115,25 @@ jobs:
           # Auto build number → comparable version = {marketing}.{run_number}
           CROWD_CAST_VERSION_BASE: ${{ steps.ver.outputs.marketing }}
           CROWD_CAST_BUILD_NUMBER: ${{ steps.ver.outputs.build }}
-        run: pwsh scripts/build-windows-installer.ps1 -Version "${{ steps.ver.outputs.marketing }}"
+          # Azure Trusted Signing service principal for -Sign (scripts/sign-windows.ps1).
+          # A plain run: step's child processes (ISCC, signtool, the signing plug-in)
+          # inherit step env, unlike the subprocess of the old signing action.
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        # -Sign Authenticode-signs every binary before ISCC packs it, then ISCC signs
+        # the uninstaller and the setup (Smart App Control blocks anything unsigned,
+        # PDOOM-1913). The setup is final when this step ends. The Ed25519/appcast step
+        # below MUST stay after it: it hashes the final .exe bytes, so signing
+        # afterwards would make WinSparkle reject the download on a length/signature
+        # mismatch.
+        run: pwsh scripts/build-windows-installer.ps1 -Version "${{ steps.ver.outputs.marketing }}" -Sign
 
-      # Authenticode-sign the installer via Azure Trusted Signing. MUST run before the
-      # Ed25519/appcast step below: that step hashes the final .exe bytes, and signing
-      # appends a signature, so signing afterwards would make WinSparkle reject the
-      # download on a length/signature mismatch. The service-principal creds must go
-      # through the action's own auth INPUTS (azure-*): the action maps those to
-      # action-scoped env vars that the signing subprocess inherits. Step-level env: is
-      # NOT seen by that subprocess (DefaultAzureCredential then fails "not configured").
-      - name: Authenticode-sign the installer (Azure Trusted Signing)
-        uses: azure/artifact-signing-action@v2
-        with:
-          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
-          endpoint: https://weu.codesigning.azure.net/
-          signing-account-name: crowdcastsign
-          certificate-profile-name: crowdcast-public
-          files-folder: ${{ github.workspace }}/dist
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
+      # The installer ships OBS Studio binaries, and OBS is GPL: attach the matching OBS
+      # source to every release (the installed THIRD-PARTY-NOTICES.txt points here).
+      - name: Fetch OBS source for the release (GPL)
+        shell: pwsh
+        run: pwsh scripts/fetch-obs-source.ps1 -OutDir dist
 
       - name: Sign installer + generate appcast
         shell: pwsh
@@ -222,11 +218,15 @@ jobs:
 
             ## What's Changed
             ${{ github.event.inputs.release_notes }}
-          # Everything but the .exe is carried forward (above) and may be absent on a
-          # very first release, so do not fail if one is missing.
+
+            ## Source code for OBS Studio
+            The Windows installer includes OBS Studio, which is licensed under the GNU GPL (version 2 or later). Its source code is attached below (`OBS-Studio-*-Sources.tar.gz`).
+          # Everything but the .exe and the OBS source is carried forward (above) and may
+          # be absent on a very first release, so do not fail if one is missing.
           fail_on_unmatched_files: false
           files: |
             dist/crowd-cast-setup.exe
+            dist/OBS-Studio-*-Sources.tar.gz
             dist/CrowdCast.dmg
             dist/crowd-cast-agent-x86_64
             dist/install-linux.sh
