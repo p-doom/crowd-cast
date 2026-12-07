@@ -22,6 +22,7 @@ const ID_STOP: &str = "cc.stop";
 const ID_PANIC: &str = "cc.panic";
 const ID_UPLOADS: &str = "cc.uploads";
 const ID_SIGN: &str = "cc.sign";
+const ID_DASHBOARD: &str = "cc.dashboard";
 const ID_SETTINGS: &str = "cc.settings";
 const ID_UPDATES: &str = "cc.updates";
 const ID_REPORT_BUG: &str = "cc.reportbug";
@@ -34,8 +35,9 @@ pub struct WindowsTray {
     /// Built in `new()`, moved into the tray in `init()`.
     pending_menu: Option<Menu>,
     tray: Option<TrayIcon>,
-    // Item handles we mutate on update(). Items we never change (panic, settings,
-    // report bug, quit, separators) are owned by the menu and don't need handles here.
+    // Item handles we mutate on update(). Items we never change (panic, dashboard,
+    // settings, report bug, quit, separators) are owned by the menu and don't need
+    // handles here.
     status_item: MenuItem,
     account_item: MenuItem,
     start_item: MenuItem,
@@ -60,6 +62,7 @@ impl WindowsTray {
         let panic_item = MenuItem::with_id(ID_PANIC, "Delete last 10 minutes", true, None);
         let uploads_item = MenuItem::with_id(ID_UPLOADS, "Pause Uploads", true, None);
         let sign_item = MenuItem::with_id(ID_SIGN, "Sign in with Google", true, None);
+        let dashboard_item = MenuItem::with_id(ID_DASHBOARD, "Open Dashboard", true, None);
         let settings_item = MenuItem::with_id(ID_SETTINGS, "Settings", true, None);
         let updates_item = MenuItem::with_id(ID_UPDATES, "Check for Updates", false, None);
         let report_bug_item = MenuItem::with_id(ID_REPORT_BUG, "Report Bug…", true, None);
@@ -79,6 +82,7 @@ impl WindowsTray {
             &sep2,
             &uploads_item,
             &sign_item,
+            &dashboard_item,
             &settings_item,
             &updates_item,
             &report_bug_item,
@@ -164,6 +168,7 @@ impl PlatformTray for WindowsTray {
                 ID_PANIC => PlatformTrayPoll::Action(TrayAction::Panic),
                 ID_UPLOADS => PlatformTrayPoll::Action(TrayAction::ToggleUploads),
                 ID_SIGN => PlatformTrayPoll::Action(TrayAction::SignIn),
+                ID_DASHBOARD => PlatformTrayPoll::Action(TrayAction::OpenDashboard),
                 ID_SETTINGS => PlatformTrayPoll::Action(TrayAction::Settings),
                 ID_UPDATES => PlatformTrayPoll::Action(TrayAction::CheckForUpdates),
                 ID_REPORT_BUG => PlatformTrayPoll::Action(TrayAction::ReportBug),
