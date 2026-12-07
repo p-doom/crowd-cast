@@ -51,11 +51,19 @@ if ($actual -ne $Sha256.ToUpperInvariant()) {
     throw "SHA-256 mismatch for $url (expected $Sha256, got $actual)."
 }
 
-# Windows' bundled bsdtar reads 7z (LZMA2) natively, so no 7-Zip install is needed.
+# Windows' bundled bsdtar reads 7z (LZMA2) natively; 7-Zip (preinstalled on GitHub's
+# Windows runners) is the fallback for a tar built without it.
 $extract = Join-Path $tmp 'x'
 New-Item -ItemType Directory -Force -Path $extract | Out-Null
 & "$env:SystemRoot\System32\tar.exe" -xf $archive -C $extract
-if ($LASTEXITCODE -ne 0) { throw "Extracting $archive failed (tar exit $LASTEXITCODE)." }
+if ($LASTEXITCODE -ne 0) {
+    $sevenZip = @("$env:ProgramFiles\7-Zip\7z.exe", (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source) |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+    if (-not $sevenZip) { throw "Extracting $archive failed (tar exit $LASTEXITCODE) and 7-Zip is not installed." }
+    Remove-Item $extract -Recurse -Force; New-Item -ItemType Directory -Force -Path $extract | Out-Null
+    & $sevenZip x $archive "-o$extract" -y | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Extracting $archive failed (7-Zip exit $LASTEXITCODE)." }
+}
 if (-not (Test-Path (Join-Path $extract 'obs.dll'))) { throw "obs.dll missing from $url." }
 
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destDir) | Out-Null

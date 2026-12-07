@@ -42,7 +42,10 @@ $iss        = Join-Path $repoRoot 'installer\windows\crowd-cast.iss'
 $targetDir  = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
 $releaseDir = Join-Path $targetDir 'release'
 $exePath    = Join-Path $releaseDir 'crowd-cast-agent.exe'
-$winSparkle = Join-Path $releaseDir 'WinSparkle.dll'
+# Straight from the fetched SDK (as generate-appcast-win.ps1 takes winsparkle-tool),
+# not the copy build.rs drops next to the exe: with the CI runner's Rust 1.100 that
+# copy was no longer in target\release.
+$winSparkle = Join-Path $repoRoot 'build\winsparkle\0.9.3\WinSparkle.dll'
 $payload    = Join-Path $repoRoot 'dist\payload'
 $signScript = Join-Path $PSScriptRoot 'sign-windows.ps1'
 
@@ -76,8 +79,7 @@ if (-not $Iscc -or -not (Test-Path $Iscc)) {
     throw "ISCC.exe (Inno Setup 6) not found. Install it: winget install JRSoftware.InnoSetup"
 }
 
-# Fetch the WinSparkle auto-update runtime; build.rs copies it next to the exe
-# (target\release) so the installer can ship it.
+# Fetch the WinSparkle auto-update runtime the installer ships.
 Write-Host "==> Fetching WinSparkle..." -ForegroundColor Cyan
 # Invoked as a PowerShell script (not an exe), so it throws on failure under
 # $ErrorActionPreference='Stop'; don't gate on $LASTEXITCODE (only set by exes).
@@ -90,7 +92,6 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed." }
 }
 if (-not (Test-Path $exePath)) { throw "Expected binary not found at $exePath." }
-# WinSparkle.dll is copied next to the exe by build.rs after fetch-winsparkle.
 if (-not (Test-Path $winSparkle)) { throw "WinSparkle.dll not found at $winSparkle (run scripts/fetch-winsparkle.ps1)." }
 
 # The OBS runtime ships in the installer, including the real obs.dll the agent links
@@ -135,7 +136,7 @@ if ($Sign) {
         } else {
             $sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'pdoom'
         }
-        if (-not $ok) { "$($b.FullName): $($sig.Status) $($sig.SignerCertificate.Subject)" }
+        if (-not $ok) { "$($b.FullName): $($sig.Status) [$($sig.SignerCertificate.Subject)] $($sig.StatusMessage)" }
     }
     if ($bad) { throw "Not signed by us:`n$($bad -join "`n")" }
     Write-Host "==> All $($binaries.Count) binaries signed." -ForegroundColor Green
