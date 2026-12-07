@@ -14,7 +14,10 @@
     (PDOOM-1913).
 
     The tag must stay on the OBS ABI the libobs-rs bindings target (32.0.x, see
-    resolve_obs_abi() in build.rs). Bumping it means a new tag + its .sha256 here.
+    resolve_obs_abi() in build.rs). Bumping it means a new tag + its .sha256 here,
+    and the same OBS version in fetch-obs-source.ps1 and
+    installer\windows\licenses\THIRD-PARTY-NOTICES.txt (OBS is GPL: every release
+    ships the matching source).
 
 .EXAMPLE
     $obsDir = pwsh scripts\fetch-obs-runtime.ps1

@@ -390,7 +390,9 @@ setup wizard's "start at login" option.
 The OBS runtime (codecs, plugins) is a pinned prebuilt release fetched by
 `scripts/fetch-obs-runtime.ps1`. With `-Sign`, the build Authenticode-signs every
 binary it ships, the uninstaller and the setup via Azure Trusted Signing
-(`scripts/sign-windows.ps1`); Smart App Control blocks anything unsigned.
+(`scripts/sign-windows.ps1`); Smart App Control blocks anything unsigned. OBS is
+GPL, so the installer also ships its license and a notice (`installer/windows/licenses/`),
+and the release workflow attaches the matching OBS source (`scripts/fetch-obs-source.ps1`).
 
 ### Linux
 

@@ -1,0 +1,43 @@
+crowd-cast for Windows: third-party software
+============================================
+
+crowd-cast itself is released under the MIT license (crowd-cast-LICENSE.txt in
+this folder). The installer also includes the following third-party software.
+
+
+OBS Studio 32.0.2
+-----------------
+
+Every file installed next to crowd-cast-agent.exe other than
+crowd-cast-agent.exe, WinSparkle.dll, the uninstaller (unins000.*) and this
+licenses folder is part of OBS Studio 32.0.2: obs.dll, the libobs-*, codec and helper DLLs, the obs-*
+programs, and the data, obs-plugins, iconengines, platforms and styles
+folders. These are the official OBS Studio 32.0.2 Windows binaries, as
+repackaged by the libobs-builds project
+(https://github.com/sshcrack/libobs-builds, release obs-build-32.0.2). They are
+unchanged, except that their code signature was replaced with ours.
+
+OBS Studio is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 2 of the License, or (at your option) any later
+version. The license text is in OBS-Studio-COPYING.txt in this folder.
+
+Source code: the complete source code of OBS Studio 32.0.2
+(OBS-Studio-32.0.2-Sources.tar.gz) is attached to every crowd-cast Windows
+release at https://github.com/p-doom/crowd-cast/releases, next to the
+installer. It is also published by the OBS Project at
+https://github.com/obsproject/obs-studio/releases/tag/32.0.2.
+
+The OBS Studio binaries include third-party libraries under their own licenses,
+among them FFmpeg, x264, libcurl, zlib, Lua, SRT, librist, libdatachannel, Qt
+and ANGLE. The OBS Project builds them from the sources and build scripts at
+https://github.com/obsproject/obs-deps.
+
+
+WinSparkle 0.9.3
+----------------
+
+WinSparkle.dll (automatic updates) is WinSparkle 0.9.3 by Vaclav Slavik,
+https://github.com/vslavik/winsparkle, released under the MIT license. Its
+license and the notices for the libraries it includes (OpenSSL, Expat) are in
+WinSparkle-COPYING.txt and WinSparkle-COPYING.expat.txt in this folder.

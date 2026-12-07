@@ -129,6 +129,12 @@ jobs:
         # mismatch.
         run: pwsh scripts/build-windows-installer.ps1 -Version "${{ steps.ver.outputs.marketing }}" -Sign
 
+      # The installer ships OBS Studio binaries, and OBS is GPL: attach the matching OBS
+      # source to every release (the installed THIRD-PARTY-NOTICES.txt points here).
+      - name: Fetch OBS source for the release (GPL)
+        shell: pwsh
+        run: pwsh scripts/fetch-obs-source.ps1 -OutDir dist
+
       - name: Sign installer + generate appcast
         shell: pwsh
         env:
@@ -212,11 +218,15 @@ jobs:
 
             ## What's Changed
             ${{ github.event.inputs.release_notes }}
-          # Everything but the .exe is carried forward (above) and may be absent on a
-          # very first release, so do not fail if one is missing.
+
+            ## Source code for OBS Studio
+            The Windows installer includes OBS Studio, which is licensed under the GNU GPL (version 2 or later). Its source code is attached below (`OBS-Studio-*-Sources.tar.gz`).
+          # Everything but the .exe and the OBS source is carried forward (above) and may
+          # be absent on a very first release, so do not fail if one is missing.
           fail_on_unmatched_files: false
           files: |
             dist/crowd-cast-setup.exe
+            dist/OBS-Studio-*-Sources.tar.gz
             dist/CrowdCast.dmg
             dist/crowd-cast-agent-x86_64
             dist/install-linux.sh

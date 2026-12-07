@@ -70,6 +70,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 ; which Smart App Control requires (PDOOM-1913). ignoreversion so an update also
 ; replaces a runtime an older version downloaded.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Licenses: OBS is GPL, so its license and a notice saying where its source is
+; (attached to every Windows release by the release workflow) ship with it.
+Source: "licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\..\LICENSE.md"; DestDir: "{app}\licenses"; DestName: "crowd-cast-LICENSE.txt"; Flags: ignoreversion
 
 [Icons]
 ; Start Menu shortcut placed directly under Programs at the SAME path the agent
