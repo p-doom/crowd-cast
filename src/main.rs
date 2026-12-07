@@ -357,6 +357,11 @@ fn main() -> Result<()> {
     // child processes and later relaunches never inherit it.
     let post_setup_run = std::env::var(POST_SETUP_ENV).is_ok();
     std::env::remove_var(POST_SETUP_ENV);
+    // Windows: on a fresh install the OBS download below ends this run and the
+    // bootstrapper's own updater relaunches us without the env marker, so the sign-in
+    // prompt was silently lost (#189). Carry the marker across in a file instead.
+    #[cfg(target_os = "windows")]
+    let post_setup_run = post_setup_marker::carry(post_setup_run);
 
     // Create tokio runtime for async operations
     let runtime = tokio::runtime::Runtime::new()?;
@@ -663,6 +668,9 @@ fn main() -> Result<()> {
     // only this (main) thread; the engine just spawned keeps recording behind it.
     if post_setup_run {
         prompt_post_setup_signin(&auth_manager, &runtime);
+        // The prompt has had its one run; drop the carried marker so it never repeats.
+        #[cfg(target_os = "windows")]
+        post_setup_marker::clear();
     }
 
     // Linux: listen for resume-from-suspend via logind and restart the recording fresh, so a
@@ -909,22 +917,130 @@ fn show_post_setup_signin_dialog() -> bool {
 }
 
 /// Show the post-setup sign-in dialog. Returns true if the user chose to sign in.
-/// Plain MessageBoxW via nwg — no `nwg::init()` required. Native message boxes have
-/// fixed Yes/No button labels, so the sign-in-vs-anonymous meaning is carried by the
-/// message text (macOS gets real "Sign In" / "Continue Anonymously" buttons).
+/// Plain ownerless MessageBoxW. Native message boxes have fixed Yes/No button labels,
+/// so the sign-in-vs-anonymous meaning is carried by the message text (macOS gets real
+/// "Sign In" / "Continue Anonymously" buttons).
+///
+/// MB_TOPMOST | MB_SETFOREGROUND: the box opens before the tray exists and, after a
+/// fresh install, in a process relaunched by the hidden OBS bootstrap updater, so a
+/// plain box can land behind the browser or installer and look like it never appeared
+/// (#189). Otherwise the same call nwg::message made (MB_YESNO | MB_ICONQUESTION).
 #[cfg(target_os = "windows")]
 fn show_post_setup_signin_dialog() -> bool {
-    use native_windows_gui as nwg;
-    let choice = nwg::message(&nwg::MessageParams {
-        title: "Sign in to CrowdCast",
-        content: "Sign in with your Google account so your contributions are credited to you?\n\n\
-                  Yes: sign in now.\n\
-                  No: continue anonymously (recordings stay linked to a random ID only; \
-                  you can sign in any time from the tray icon).",
-        buttons: nwg::MessageButtons::YesNo,
-        icons: nwg::MessageIcons::Question,
-    });
-    choice == nwg::MessageChoice::Yes
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+    let title = HSTRING::from("Sign in to CrowdCast");
+    let content = HSTRING::from(
+        "Sign in with your Google account so your contributions are credited to you?\n\n\
+         Yes: sign in now.\n\
+         No: continue anonymously (recordings stay linked to a random ID only; \
+         you can sign in any time from the tray icon).",
+    );
+    let choice = unsafe {
+        MessageBoxW(
+            HWND::default(),
+            &content,
+            &title,
+            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    choice == IDYES
+}
+
+/// File twin of `POST_SETUP_ENV`, Windows only. The first run after the setup wizard
+/// downloads OBS, and on Windows that download ends the process and the bootstrapper's
+/// updater script relaunches the agent with a fresh environment, dropping the env
+/// marker before the sign-in prompt is reached (#189). The marker file survives that
+/// relaunch and is removed once the prompt has run.
+#[cfg(target_os = "windows")]
+mod post_setup_marker {
+    use std::path::{Path, PathBuf};
+    use tracing::{info, warn};
+
+    fn path() -> Option<PathBuf> {
+        directories::ProjectDirs::from("dev", "crowd-cast", "agent")
+            .map(|p| p.data_dir().join("post_setup_signin_pending"))
+    }
+
+    /// Whether this run should show the post-setup sign-in prompt. `from_env` is the
+    /// env marker; when set it is written to the file so a relaunch still sees it.
+    pub fn carry(from_env: bool) -> bool {
+        match path() {
+            Some(p) => carry_at(&p, from_env),
+            None => from_env,
+        }
+    }
+
+    pub fn clear() {
+        if let Some(p) = path() {
+            clear_at(&p);
+        }
+    }
+
+    pub(super) fn carry_at(path: &Path, from_env: bool) -> bool {
+        if from_env {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Err(e) = std::fs::write(path, b"1") {
+                warn!("Could not persist the post-setup sign-in marker: {}", e);
+            }
+            return true;
+        }
+        let pending = path.exists();
+        if pending {
+            info!("Post-setup sign-in still pending from an earlier run (OBS bootstrap relaunch)");
+        }
+        pending
+    }
+
+    pub(super) fn clear_at(path: &Path) {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("Could not remove the post-setup sign-in marker: {}", e),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scratch(name: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "cc-post-setup-marker-{}-{}",
+                name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir.join("data").join("post_setup_signin_pending")
+        }
+
+        #[test]
+        fn env_marker_survives_a_relaunch_until_cleared() {
+            let p = scratch("relaunch");
+            // Post-wizard run: env marker set, OBS bootstrap then exits before the prompt.
+            assert!(carry_at(&p, true));
+            // Relaunch by the bootstrap updater: no env marker, the file carries it.
+            assert!(carry_at(&p, false));
+            // Prompt ran: marker cleared, later launches stay quiet.
+            clear_at(&p);
+            assert!(!carry_at(&p, false));
+            let _ = std::fs::remove_dir_all(p.parent().unwrap().parent().unwrap());
+        }
+
+        #[test]
+        fn no_marker_means_no_prompt() {
+            let p = scratch("none");
+            assert!(!carry_at(&p, false));
+            // Clearing a marker that was never written is a quiet no-op.
+            clear_at(&p);
+            assert!(!carry_at(&p, false));
+        }
+    }
 }
 
 /// Linux: no native dialog. GTK must never be initialized inside this libobs-owning
