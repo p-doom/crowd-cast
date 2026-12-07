@@ -15,6 +15,9 @@ pub enum TrayAction {
     Panic,
     ToggleUploads,
     SignIn,
+    /// Only the Windows tray has an "Open Dashboard" item.
+    #[cfg(target_os = "windows")]
+    OpenDashboard,
     Settings,
     CheckForUpdates,
     ReportBug,

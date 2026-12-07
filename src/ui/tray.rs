@@ -154,6 +154,10 @@ fn open_url(url: &str) {
     warn!("No URL opener available on this platform; visit {}", url);
 }
 
+/// Same dashboard the sign-in success page links (src/auth/oauth.rs).
+#[cfg(target_os = "windows")]
+const DASHBOARD_URL: &str = "https://pdoom.org/crowd_cast_dashboard.html";
+
 // ---------------------------------------------------------------------------
 // Auth display helper
 // ---------------------------------------------------------------------------
@@ -401,6 +405,11 @@ impl TrayApp {
                     }
                     TrayAction::SignIn => {
                         self.handle_sign_in();
+                    }
+                    #[cfg(target_os = "windows")]
+                    TrayAction::OpenDashboard => {
+                        info!("Dashboard requested via tray");
+                        open_url(DASHBOARD_URL);
                     }
                     TrayAction::Settings => {
                         self.show_settings_panel();
