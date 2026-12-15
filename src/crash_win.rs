@@ -172,6 +172,48 @@ pub fn watch_session_end() {
     }
 }
 
+/// Whether this session is locked right now: `Some(true)` locked, `Some(false)` unlocked,
+/// `None` unknown (query failed). Used at startup and while locked (PDOOM-1930).
+pub fn session_is_locked() -> Option<bool> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::RemoteDesktop::{
+        WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+        WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
+        WTS_SESSIONSTATE_UNLOCK,
+    };
+    unsafe {
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        )
+        .ok()?;
+        if buffer.is_null() {
+            return None;
+        }
+        let state = if (bytes as usize) >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*(buffer.0 as *const WTSINFOEXW);
+            if info.Level == 1 {
+                match info.Data.WTSInfoExLevel1.SessionFlags as u32 {
+                    WTS_SESSIONSTATE_LOCK => Some(true),
+                    WTS_SESSIONSTATE_UNLOCK => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        WTSFreeMemory(buffer.0 as *mut core::ffi::c_void);
+        state
+    }
+}
+
 unsafe fn run_session_end_window() {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND};
@@ -224,12 +266,27 @@ unsafe fn run_session_end_window() {
         hinstance,
         None,
     );
-    if let Err(e) = created {
-        warn!("session-end watcher: CreateWindowExW failed: {e}");
-        return;
-    }
+    let hwnd = match created {
+        Ok(hwnd) => hwnd,
+        Err(e) => {
+            warn!("session-end watcher: CreateWindowExW failed: {e}");
+            return;
+        }
+    };
 
     info!("Session-end watcher window created");
+
+    // Lock/unlock notifications (WM_WTSSESSION_CHANGE) pause recording while the session is
+    // locked (PDOOM-1930). Without them the engine still sees the lock state at startup and
+    // by polling while locked.
+    {
+        use windows::Win32::System::RemoteDesktop::{
+            WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+        };
+        if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+            warn!("session-end watcher: WTSRegisterSessionNotification failed: {e}");
+        }
+    }
 
     let mut msg = MSG::default();
     loop {
@@ -251,7 +308,8 @@ unsafe extern "system" fn session_wndproc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE,
+        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     match msg {
@@ -270,6 +328,14 @@ unsafe extern "system" fn session_wndproc(
                 // A known, logged termination cause; clear the marker so the next
                 // launch does not misread this as a native crash.
                 crate::crash::clear_run_marker();
+            }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            match wparam.0 as u32 {
+                WTS_SESSION_LOCK => crate::notify_session_lock(true),
+                WTS_SESSION_UNLOCK => crate::notify_session_lock(false),
+                _ => {}
             }
             LRESULT(0)
         }

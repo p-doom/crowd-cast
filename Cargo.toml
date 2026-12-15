@@ -147,6 +147,9 @@ windows = { version = "0.58", features = [
     # GetModuleHandleExW/GetModuleFileNameW resolve the faulting module of a native crash,
     # and GetModuleHandleW gives the session-end watcher window its HINSTANCE (PDOOM-1448).
     "Win32_System_LibraryLoader",
+    # Session lock/unlock notifications and lock state: pause recording while locked
+    # (PDOOM-1930).
+    "Win32_System_RemoteDesktop",
     "Win32_System_Power",
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",

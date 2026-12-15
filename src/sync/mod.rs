@@ -39,6 +39,12 @@ pub enum EngineCommand {
     /// independent resume signal); the engine's wall-clock-gap check is the fallback. macOS uses
     /// `RestartProcess` via its restart-on-unlock path instead, so it never sends this.
     ResumeFromSuspend,
+    /// Windows: the session was locked (pause recording, drop input; PDOOM-1930).
+    #[cfg(target_os = "windows")]
+    SessionLocked,
+    /// Windows: the session was unlocked.
+    #[cfg(target_os = "windows")]
+    SessionUnlocked,
     /// Shutdown the engine
     Shutdown,
 }

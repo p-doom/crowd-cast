@@ -132,6 +132,21 @@ unsafe extern "system" fn power_resume_callback(
     0 // ERROR_SUCCESS
 }
 
+/// Windows: tell the engine the session was locked or unlocked, so recording pauses on the
+/// lock screen (PDOOM-1930). Called from the session-end watcher in `crash_win.rs`.
+#[cfg(windows)]
+pub(crate) fn notify_session_lock(locked: bool) {
+    if let Ok(guard) = WIN_CMD_SENDER.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.try_send(if locked {
+                EngineCommand::SessionLocked
+            } else {
+                EngineCommand::SessionUnlocked
+            });
+        }
+    }
+}
+
 use config::Config;
 use installer::{needs_setup, reconcile_autostart, run_wizard_gui, AutostartConfig};
 use sync::{create_engine_channels, EngineCommand, SyncEngine};
