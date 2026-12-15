@@ -6301,7 +6301,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         self.idle_paused = true;
         if !self.pause_recording() {
             // Same as a failed idle pause: still recording, so don't claim the pause. Input
-            // stays dropped while locked; the idle timeout retries the pause.
+            // stays dropped while locked, and poll_session_lock retries the pause.
             warn!("Pause on lock did not take; still recording, input dropped until unlock");
             self.idle_paused = false;
         }
@@ -6335,6 +6335,18 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         if crate::crash_win::session_is_locked() != Some(true) {
             info!("Session no longer locked (unlock seen by polling)");
             self.handle_session_unlocked().await;
+            return;
+        }
+        // Still locked. If the pause on lock did not take (OBS refuses a pause before the
+        // first frame is encoded, PDOOM-1450), try again rather than record the lock screen
+        // until the idle timeout.
+        if self.current_session.is_some() && !self.is_paused {
+            self.idle_paused = true;
+            if self.pause_recording() {
+                info!("Recording paused on the second try while locked");
+            } else {
+                self.idle_paused = false;
+            }
         }
     }
 
