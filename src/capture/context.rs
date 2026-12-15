@@ -159,6 +159,13 @@ pub struct CaptureContext {
     /// focus. See `sources::should_skip_unresolvable`.
     #[cfg(target_os = "windows")]
     follow_focus_unresolvable: Option<(isize, u8)>,
+    /// Windows follow-focus (PDOOM-1977): windows judged uncapturable in this process (WGC
+    /// refused to bind them, or the dead-source ladder judged them; keyed on handle + class) and
+    /// windows that delivered frames. Follow-focus never re-points onto an uncapturable window,
+    /// and the dead-source ladder never restarts over one. Process lifetime, kept across source
+    /// rebuilds (window handles stay valid). See `capture::refused_windows`.
+    #[cfg(target_os = "windows")]
+    refused_windows: super::refused_windows::RefusedWindows,
     /// macOS: whether the multi-monitor capture path (normalized canvas + per-display fit) is
     /// enabled. Set from `config.capture.mac_multi_monitor_capture` at startup. Kill-switch;
     /// when false, behaves exactly like the pre-feature main-display-only path.
@@ -292,6 +299,8 @@ impl CaptureContext {
             last_monitor_fit: None,
             #[cfg(target_os = "windows")]
             follow_focus_unresolvable: None,
+            #[cfg(target_os = "windows")]
+            refused_windows: Default::default(),
             #[cfg(target_os = "macos")]
             mac_multi_monitor_capture: false,
             #[cfg(all(target_os = "macos", not(no_tray)))]
@@ -2114,10 +2123,16 @@ impl CaptureContext {
     /// (so the monitor fit that follows always derives geometry from whatever window ends up
     /// bound). Safe to call every poll and outside a recording (mirrors `apply_monitor_fit_to_active`:
     /// no session/pause guard, only the internal early-returns). Windows-only.
+    ///
+    /// PDOOM-1977: never re-points onto a window WGC refused to bind (see
+    /// `capture::refused_windows`), and moves a source bound to one back to a capturable window
+    /// of the app. Returns true when this tick moved the binding OFF such a window, so the
+    /// engine can restart the app's dead clock (the time spent on the refused window says
+    /// nothing about the window now bound).
     #[cfg(target_os = "windows")]
-    pub fn apply_focused_window_to_active(&mut self) {
+    pub fn apply_focused_window_to_active(&mut self) -> bool {
         let Some(app) = self.active_capture_app.clone() else {
-            return;
+            return false;
         };
         // Read the source's current binding without holding the borrow across the (FFI-heavy)
         // enumeration below.
@@ -2126,20 +2141,30 @@ impl CaptureContext {
             .get(app.as_str())
             .map(|(_, source)| source.bound_hwnd())
         else {
-            return;
+            return false;
         };
 
+        self.observe_wgc_refusals(&app, bound);
+
         let foreground = super::window_geometry::foreground_window_of_app(&app);
-        let Some(target_hwnd) = super::sources::plan_repoint(foreground, bound) else {
-            return;
-        };
+        let target_hwnd =
+            match super::sources::plan_repoint_avoiding_uncapturable(foreground, bound, |hwnd| {
+                self.window_known_uncapturable(hwnd)
+            }) {
+                super::sources::FocusRepoint::Keep => return false,
+                super::sources::FocusRepoint::FallBack => {
+                    return self.fall_back_from_uncapturable_window()
+                }
+                super::sources::FocusRepoint::To(hwnd) => hwnd,
+            };
+        let leaving_uncapturable = bound.is_some_and(|b| self.window_known_uncapturable(b));
 
         // A target the last enumeration could not resolve (UWP frame parent) stays foreground
         // for as long as the user is in that app; back off instead of paying for a guaranteed-
         // miss enumeration every tick.
         if super::sources::should_skip_unresolvable(&mut self.follow_focus_unresolvable, target_hwnd)
         {
-            return;
+            return false;
         }
 
         // Resolve the target window's CURRENT obs_id from a fresh enumeration (never a cached
@@ -2148,7 +2173,7 @@ impl CaptureContext {
             Ok(w) => w,
             Err(e) => {
                 debug!("Follow-focus: window enumeration failed for '{}': {}", app, e);
-                return;
+                return false;
             }
         };
         let obs_id = match super::sources::select_window_by_handle(&candidates, target_hwnd) {
@@ -2176,22 +2201,25 @@ impl CaptureContext {
                         "Follow-focus: target window {:#x} not bindable for '{}' (strict or permissive); keeping current binding",
                         target_hwnd, app
                     );
-                    return;
+                    return false;
                 }
             },
         };
         self.follow_focus_unresolvable = None;
 
         let Some((_, source)) = self.app_scenes.get_mut(app.as_str()) else {
-            return;
+            return false;
         };
         match source.update_to_window(target_hwnd, &obs_id) {
-            Ok(()) => info!(
-                "Follow-focus: re-pointed '{}' from {:#x} to window {:#x}",
-                app,
-                bound.unwrap_or(0),
-                target_hwnd
-            ),
+            Ok(()) => {
+                info!(
+                    "Follow-focus: re-pointed '{}' from {:#x} to window {:#x}",
+                    app,
+                    bound.unwrap_or(0),
+                    target_hwnd
+                );
+                leaving_uncapturable
+            }
             Err(e) => {
                 warn!("Follow-focus: re-point failed for '{}': {}", app, e);
                 // A failed OBS update leaves bound_hwnd unchanged, so the very next 100ms poll
@@ -2199,6 +2227,151 @@ impl CaptureContext {
                 // enumeration cost at 10Hz. Back off exactly like an unresolvable window.
                 self.follow_focus_unresolvable =
                     Some((target_hwnd, super::sources::UNRESOLVABLE_RETRY_TICKS));
+                false
+            }
+        }
+    }
+
+    /// PDOOM-1977: attribute libobs' WGC window refusals (`obs_log::wgc_window_refusals`) to
+    /// the active source's bound window, and remember which windows delivered frames. A window
+    /// judged refused (see `refused_windows::REFUSALS_TO_JUDGE`) is remembered as uncapturable
+    /// only if it is OWNED: a refused dialog leaves its app's main window to record, while a
+    /// refused unowned window stays the dead-source ladder's business, as before.
+    #[cfg(target_os = "windows")]
+    fn observe_wgc_refusals(&mut self, app: &str, bound: Option<isize>) {
+        let refusals = super::obs_log::wgc_window_refusals();
+        let source = self.app_scenes.get(app).map(|(_, source)| source);
+        let judged = self.refused_windows.observe(app, bound, refusals, || {
+            source
+                .and_then(|s| s.dimensions().ok())
+                .is_some_and(|(w, h)| w > 0 && h > 0)
+        });
+        let Some(hwnd) = judged else {
+            return;
+        };
+        if super::win_enum::window_owner(hwnd) == 0 {
+            warn!(
+                "WGC refused to bind window {:#x} of '{}' ({}); it is not an owned dialog, so it \
+                 stays with the dead-source ladder (PDOOM-1977)",
+                hwnd,
+                app,
+                super::win_enum::describe_bound_window(hwnd)
+            );
+            return;
+        }
+        self.judge_window_uncapturable(hwnd, "WGC refused to bind it");
+    }
+
+    /// PDOOM-1977: whether `hwnd` was judged uncapturable in this process (handle + class, so a
+    /// recycled handle is not mistaken for it and a retitled dialog still is).
+    #[cfg(target_os = "windows")]
+    pub fn window_known_uncapturable(&self, hwnd: isize) -> bool {
+        !self.refused_windows.is_empty()
+            && self
+                .refused_windows
+                .is_refused(hwnd, &super::win_enum::window_class(hwnd))
+    }
+
+    /// PDOOM-1977: whether a window of `app` other than `hwnd` delivered frames in this
+    /// process (the capture stack demonstrably works for this app).
+    #[cfg(target_os = "windows")]
+    pub fn app_had_other_ready_window(&self, app: &str, hwnd: isize) -> bool {
+        self.refused_windows.other_window_ready(app, hwnd)
+    }
+
+    /// PDOOM-1977: whether `hwnd` itself delivered frames for `app` earlier in this process
+    /// (then it is capturable, and is never judged otherwise).
+    #[cfg(target_os = "windows")]
+    pub fn window_was_ready(&self, app: &str, hwnd: isize) -> bool {
+        self.refused_windows.window_ready(app, hwnd)
+    }
+
+    /// PDOOM-1977: remember `hwnd` as uncapturable for the rest of this process, so follow-focus
+    /// never re-points onto it again (whatever title it shows next). `why` is for the log.
+    #[cfg(target_os = "windows")]
+    pub fn judge_window_uncapturable(&mut self, hwnd: isize, why: &str) {
+        let class = super::win_enum::window_class(hwnd);
+        if self.refused_windows.mark(hwnd, &class) {
+            warn!(
+                "Window {:#x} cannot be captured ({}): {}; follow-focus stays on a capturable \
+                 window of the app while it has focus, for the rest of this process (PDOOM-1977)",
+                hwnd,
+                why,
+                super::win_enum::describe_bound_window(hwnd)
+            );
+        }
+    }
+
+    /// PDOOM-1977: if the active source is bound to a window judged uncapturable, re-point it to
+    /// the nearest capturable owner of that window, else another capturable window of the app
+    /// (`sources::pick_uncapturable_fallback`). Returns whether it re-pointed. With no
+    /// alternative the binding stays (the dead-source ladder then pauses rather than restarts)
+    /// and the lookup backs off like an unresolvable follow-focus target.
+    #[cfg(target_os = "windows")]
+    pub fn fall_back_from_uncapturable_window(&mut self) -> bool {
+        let Some(app) = self.active_capture_app.clone() else {
+            return false;
+        };
+        let Some(Some(bound)) = self
+            .app_scenes
+            .get(app.as_str())
+            .map(|(_, source)| source.bound_hwnd())
+        else {
+            return false;
+        };
+        if !self.window_known_uncapturable(bound)
+            || super::sources::should_skip_unresolvable(&mut self.follow_focus_unresolvable, bound)
+        {
+            return false;
+        }
+        let candidates = match super::sources::enumerate_capture_windows() {
+            Ok(w) => w,
+            Err(e) => {
+                debug!(
+                    "Uncapturable-window fallback: enumeration failed for '{}': {}",
+                    app, e
+                );
+                return false;
+            }
+        };
+        let owners = super::win_enum::owner_chain(bound, super::sources::FALLBACK_OWNER_DEPTH);
+        let Some((hwnd, obs_id)) = super::sources::pick_uncapturable_fallback(
+            &candidates,
+            &app,
+            &owners,
+            |h| super::win_enum::window_owner(h) != 0,
+            |h| self.window_known_uncapturable(h),
+        ) else {
+            debug!(
+                "Uncapturable-window fallback: '{}' has no other capturable window; keeping \
+                 {:#x}",
+                app, bound
+            );
+            self.follow_focus_unresolvable =
+                Some((bound, super::sources::UNRESOLVABLE_RETRY_TICKS));
+            return false;
+        };
+        let Some((_, source)) = self.app_scenes.get_mut(app.as_str()) else {
+            return false;
+        };
+        match source.update_to_window(hwnd, &obs_id) {
+            Ok(()) => {
+                self.follow_focus_unresolvable = None;
+                info!(
+                    "Follow-focus: '{}' was bound to uncapturable window {:#x}; fell back to \
+                     window {:#x} (PDOOM-1977)",
+                    app, bound, hwnd
+                );
+                true
+            }
+            Err(e) => {
+                warn!(
+                    "Uncapturable-window fallback: re-point failed for '{}': {}",
+                    app, e
+                );
+                self.follow_focus_unresolvable =
+                    Some((bound, super::sources::UNRESOLVABLE_RETRY_TICKS));
+                false
             }
         }
     }

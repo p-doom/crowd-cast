@@ -33,6 +33,8 @@ pub(crate) mod gnome_screencast;
 pub(crate) mod monitor_layout;
 mod recording;
 mod recovery;
+#[cfg(target_os = "windows")]
+mod refused_windows;
 mod sources;
 #[cfg(target_os = "windows")]
 pub(crate) mod win_enum;

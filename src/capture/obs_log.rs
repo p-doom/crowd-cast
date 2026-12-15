@@ -32,6 +32,31 @@ static WINDOW_DEPTH: AtomicUsize = AtomicUsize::new(0);
 /// Bumped each time a window opens, so the logger resets its per-attempt info budget.
 static WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Number of WGC window bind refusals libobs has logged in this process (PDOOM-1977).
+static WGC_WINDOW_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a libobs log line reports WGC refusing to bind a window with E_INVALIDARG
+/// (0x80070057), as logged by libobs-winrt (`CreateForWindow (0x%08X)`, optionally followed by
+/// `: <message>`, or the same from `winrt_capture_init`). Field evidence (PDOOM-1977): Siemens
+/// NX `NX_SURFACE_WND_DIALOG`, `#32770` Open dialogs and Origin/Abaqus dialogs are refused on
+/// every bind attempt while the same app's main window captures fine in the same process. The
+/// line carries no window handle; `capture::refused_windows` attributes it to the bound window.
+fn is_wgc_window_refusal(msg: &str) -> bool {
+    const HRESULT: &str = "0x80070057";
+    ["CreateForWindow (", "winrt_capture_init ("]
+        .iter()
+        .any(|prefix| {
+            msg.strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(HRESULT))
+        })
+}
+
+/// How many WGC window bind refusals libobs has logged so far (monotonic, see
+/// `is_wgc_window_refusal`). Counted whether or not the line was forwarded to our log.
+pub(super) fn wgc_window_refusals() -> u64 {
+    WGC_WINDOW_REFUSALS.load(Ordering::SeqCst)
+}
+
 /// While alive, libobs info, warning and error lines are forwarded (shared budget).
 pub(super) struct EncoderStartWindow(());
 
@@ -142,6 +167,10 @@ impl ObsLogger for TracingObsLogger {
                 admit
             }
         };
+        // PDOOM-1977: every refusal counts, whether or not the flood guard forwards the line.
+        if !matches!(level, ObsLogLevel::Debug) && is_wgc_window_refusal(&msg) {
+            WGC_WINDOW_REFUSALS.fetch_add(1, Ordering::SeqCst);
+        }
         if forward {
             match level {
                 ObsLogLevel::Error => error!("[libobs] {}", msg),
@@ -170,6 +199,26 @@ mod tests {
         // New window: admitted again, and the 2 dropped lines are reported once.
         assert_eq!(g.admit(t0 + Duration::from_secs(61)), (true, 2));
         assert_eq!(g.admit(t0 + Duration::from_secs(62)), (true, 0));
+    }
+
+    #[test]
+    fn wgc_window_refusal_lines_are_recognised() {
+        // The two libobs-winrt formats, with and without the trailing message.
+        assert!(is_wgc_window_refusal("CreateForWindow (0x80070057)"));
+        assert!(is_wgc_window_refusal(
+            "CreateForWindow (0x80070057): The parameter is incorrect."
+        ));
+        assert!(is_wgc_window_refusal("winrt_capture_init (0x80070057)"));
+        assert!(is_wgc_window_refusal("CreateForWindow (0x80070057"));
+        // Other HRESULTs, monitor capture and unrelated lines are not window refusals.
+        assert!(!is_wgc_window_refusal("CreateForWindow (0x80004005)"));
+        assert!(!is_wgc_window_refusal("CreateForMonitor (0x80070057)"));
+        assert!(!is_wgc_window_refusal("StartCapture (0x80070057)"));
+        assert!(!is_wgc_window_refusal(
+            "[window-capture: 'x'] CreateForWindow (0x80070057)"
+        ));
+        assert!(!is_wgc_window_refusal("CreateForWindow (0x8007"));
+        assert!(!is_wgc_window_refusal(""));
     }
 
     #[test]
