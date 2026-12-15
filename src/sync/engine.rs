@@ -322,6 +322,29 @@ fn cached_window_probe_verdict(
     }
 }
 
+/// Windows (PDOOM-1977): which window probe decides "window-less" for the dead-source ladder.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LadderWindowProbe {
+    /// The app has a capture source: window-less means nothing the refresh path could bind,
+    /// strict or permissive (PDOOM-1274).
+    Bindable,
+    /// The app has no capture scene yet (it started after the agent): only a STRICT window
+    /// lets the scene-creating restart work, so the ladder asks exactly what the needs-scene
+    /// gate asks (`needs_scene_restart_blocked_window_less`), and the two never disagree about
+    /// whether a restart can help.
+    Strict,
+}
+
+#[cfg(target_os = "windows")]
+fn ladder_window_probe(needs_scene: bool) -> LadderWindowProbe {
+    if needs_scene {
+        LadderWindowProbe::Strict
+    } else {
+        LadderWindowProbe::Bindable
+    }
+}
+
 /// Windows (#137): what the dead-source ladder knows about the WINDOW the dead source is bound
 /// to. `dead_source_action` only sees the app; these facts separate "this one window never
 /// delivers WGC frames" (an owned dialog, while the same app's main window captures fine) from
@@ -348,6 +371,29 @@ struct DeadWindowFacts {
     window_stayed_dead: bool,
     /// The in-process alert de-dupe for this app (`capture_alerted_apps`).
     already_alerted: bool,
+    /// PDOOM-1977: this process already judged the bound window uncapturable (WGC refused to
+    /// bind it; keyed on handle + class, so a retitled dialog is still recognised).
+    uncapturable_this_process: bool,
+    /// PDOOM-1977: a different window of the same app delivered frames in this process.
+    other_window_ready: bool,
+    /// PDOOM-1977: the bound window itself delivered frames earlier in this process.
+    window_ready_before: bool,
+}
+
+/// PDOOM-1977: the bound window is one this process cannot capture, so neither a restart nor
+/// the restart-your-machine alert can help: it was refused by WGC, or it is an owned dialog that
+/// never delivered a frame while another window of the same app captured fine in this very
+/// process (the field shape of NX, `#32770` Open and Origin/Abaqus dialogs, whose restarts were
+/// followed by the same dialog dead again). Stack-wide evidence (another window also stayed
+/// dead) keeps the latter on the ladder, since that is what a wedge looks like, and so does a
+/// dialog that captured earlier in this process (demonstrably capturable).
+#[cfg(target_os = "windows")]
+fn window_uncapturable_here(facts: &DeadWindowFacts) -> bool {
+    facts.uncapturable_this_process
+        || (facts.owned
+            && facts.other_window_ready
+            && !facts.window_ready_before
+            && !facts.other_window_dead)
 }
 
 /// Windows-only refinement of a `dead_source_action` decision, applied when the bound window's
@@ -371,6 +417,9 @@ struct DeadWindowFacts {
 ///     app's dead clock belongs to the previous window): Wait, give it its own threshold;
 ///   - otherwise (no evidence either way, e.g. an unowned main window dead before and after
 ///     the restart with nothing ready since): Alert, exactly as today.
+/// - PDOOM-1977, ahead of both rows above: Restart or Alert on a window this process cannot
+///   capture (`window_uncapturable_here`): PauseOnly. The caller first tries to move the
+///   capture to a capturable window of the app instead.
 #[cfg(target_os = "windows")]
 fn refine_dead_action_for_window(
     action: &DeadSourceAction,
@@ -394,6 +443,9 @@ fn refine_dead_action_for_window(
         DeadSourceAction::Wait => DeadSourceAction::Wait,
         DeadSourceAction::PauseOnly => DeadSourceAction::PauseOnly,
         DeadSourceAction::Hold => DeadSourceAction::Hold,
+        DeadSourceAction::Restart | DeadSourceAction::Alert if window_uncapturable_here(&facts) => {
+            DeadSourceAction::PauseOnly
+        }
         DeadSourceAction::Restart => {
             if !(facts.restarted_before || facts.known_uncapturable) {
                 DeadSourceAction::Restart
@@ -773,6 +825,30 @@ fn clear_capture_dead_restart(app: &str) {
     }
 }
 
+/// Windows (PDOOM-1977): drop restart-history timestamps that lie in the future. A restart
+/// stamped while the system clock ran ahead (a recorder booted two days fast, logged a
+/// `Detected 172384s wall-clock gap`, then the clock was corrected) otherwise reads as "0s since
+/// the last one" on every check, and the backoff defers every restart until the clock catches
+/// up: one recorder lost 78 minutes that way. A future stamp says nothing trustworthy about
+/// when we last restarted, so it is ignored, and the next allowed restart rewrites the file
+/// without it. Gated to Windows so macOS, whose tray watchdog shares this backoff, stays
+/// bit-identical.
+#[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
+const DROP_FUTURE_RESTART_TIMESTAMPS: bool = cfg!(target_os = "windows");
+
+/// The restart-history timestamps (one per line in `body`) inside the backoff window ending at
+/// `now`: unparseable lines and stamps older than [`RESTART_HISTORY_WINDOW`] are dropped, and
+/// so are stamps later than `now` when `drop_future` (see [`DROP_FUTURE_RESTART_TIMESTAMPS`]).
+#[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
+fn recent_restart_timestamps(body: &str, now: u64, drop_future: bool) -> Vec<u64> {
+    let cutoff = now.saturating_sub(RESTART_HISTORY_WINDOW.as_secs());
+    body.lines()
+        .filter_map(|l| l.trim().parse::<u64>().ok())
+        .filter(|&ts| ts >= cutoff)
+        .filter(|&ts| !drop_future || ts <= now)
+        .collect()
+}
+
 /// Whether a restart is allowed under the exponential backoff, recording `now`
 /// when it is. Reads the restart-history marker file, drops timestamps older
 /// than the window, and requires the gap since the most recent restart to be at
@@ -795,18 +871,12 @@ fn restart_allowed_with_backoff() -> bool {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let cutoff = now.saturating_sub(RESTART_HISTORY_WINDOW.as_secs());
 
     // Read existing timestamps (one per line), dropping anything unparseable or
     // older than the window. A missing file simply yields an empty history.
     let mut recent: Vec<u64> = std::fs::read_to_string(&path)
         .ok()
-        .map(|s| {
-            s.lines()
-                .filter_map(|l| l.trim().parse::<u64>().ok())
-                .filter(|&ts| ts >= cutoff)
-                .collect()
-        })
+        .map(|s| recent_restart_timestamps(&s, now, DROP_FUTURE_RESTART_TIMESTAMPS))
         .unwrap_or_default();
 
     if let Some(&last) = recent.iter().max() {
@@ -3050,8 +3120,17 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // PDOOM-1274) is exempt from every restart path — a fresh process cannot conjure a
         // window — and instead pauses recording after DEAD_PAUSE_AFTER. macOS/Linux have no
         // window-less failure shape, so they always pass false.
+        //
+        // An app with no capture scene yet has no source at all, and the needs-scene path owns
+        // it: that path only restarts once a STRICT window exists (scene creation binds nothing
+        // else). Ask the same question here (PDOOM-1977); asking "any bindable window" let a
+        // permissive-only window (a splash, a tool window) through, so this ladder restarted
+        // 12s after the needs-scene path had declined to.
         #[cfg(target_os = "windows")]
-        let window_less = !self.capture_ctx.active_app_has_capturable_window(&app);
+        let window_less = match ladder_window_probe(self.capture_ctx.needs_scene_for_app(&app)) {
+            LadderWindowProbe::Strict => self.needs_scene_restart_blocked_window_less(&app),
+            LadderWindowProbe::Bindable => !self.capture_ctx.active_app_has_capturable_window(&app),
+        };
         #[cfg(not(target_os = "windows"))]
         let window_less = false;
 
@@ -3098,7 +3177,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // WINDOW, so one never-delivering dialog no longer reaches the reboot prompt (see
         // refine_dead_action_for_window). macOS: no refinement, decision unchanged.
         #[cfg(target_os = "windows")]
-        let (action, dead_window) = self.refine_dead_action_windows(
+        let (action, dead_window, moved_off_uncapturable) = self.refine_dead_action_windows(
             &app,
             action,
             surface_failure && !window_less,
@@ -3106,6 +3185,14 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             ESCALATE_AFTER,
             already_alerted,
         );
+        // PDOOM-1977: the capture moved off a window this process cannot capture, to one of the
+        // app's capturable windows. The dead time belongs to the window we left, so restart the
+        // clock, and skip this tick's refresh (it would only re-bind the window just bound).
+        #[cfg(target_os = "windows")]
+        if moved_off_uncapturable {
+            self.capture_dead_since.remove(&app);
+            return true;
+        }
 
         match action {
             DeadSourceAction::Wait => false,
@@ -3212,7 +3299,9 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
     /// Windows (#137): gather the bound window's facts, apply `refine_dead_action_for_window`,
     /// and do the refinement's own bookkeeping. Returns the refined action plus the bound
     /// window's identity (the Restart arm records it). `track` is "preconditions met and the
-    /// app has a window": only then does a dead tick count as a window staying dead.
+    /// app has a window": only then does a dead tick count as a window staying dead. The third
+    /// value is true when the capture was moved off a window this process cannot capture
+    /// (PDOOM-1977): the tick is handled, nothing else is to be done.
     ///
     /// Side effects, all window-scoped: one rate-limited diagnostic line per dead-with-window
     /// episode; on a downgraded Alert, the identity is remembered as uncapturable (24h) and the
@@ -3228,18 +3317,18 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         now: Instant,
         stay_dead_after: Duration,
         already_alerted: bool,
-    ) -> (DeadSourceAction, Option<String>) {
+    ) -> (DeadSourceAction, Option<String>, bool) {
         use crate::capture::dead_windows::{identity_of, unix_now_secs, RecordKind};
 
         let Some((hwnd, obs_id)) = self.capture_ctx.active_bound_window() else {
             self.dead_window_evidence.bound_track = None;
-            return (action, None);
+            return (action, None, false);
         };
         let identity = identity_of(&obs_id);
         let evidence = &mut self.dead_window_evidence;
         if !track {
             evidence.bound_track = None;
-            return (action, Some(identity));
+            return (action, Some(identity), false);
         }
         evidence.note_dead_tick(&identity, now, stay_dead_after);
 
@@ -3247,7 +3336,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             action,
             DeadSourceAction::Restart | DeadSourceAction::Alert | DeadSourceAction::Hold
         ) {
-            return (action, Some(identity));
+            return (action, Some(identity), false);
         }
 
         // One diagnostic line per dead-with-window episode (per identity, reset when any
@@ -3269,7 +3358,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         }
 
         if action == DeadSourceAction::Hold {
-            return (action, Some(identity));
+            return (action, Some(identity), false);
         }
 
         let now_secs = unix_now_secs();
@@ -3290,8 +3379,29 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             other_window_dead,
             window_stayed_dead,
             already_alerted,
+            uncapturable_this_process: self.capture_ctx.window_known_uncapturable(hwnd),
+            other_window_ready: self.capture_ctx.app_had_other_ready_window(app, hwnd),
+            window_ready_before: self.capture_ctx.window_was_ready(app, hwnd),
         };
         let refined = refine_dead_action_for_window(&action, facts);
+
+        // PDOOM-1977: a window this process cannot capture. Remember it (handle + class, not
+        // the title NX churns) so follow-focus never re-points onto it again, and move the
+        // capture to a capturable window of the app right away: the app keeps being recorded,
+        // with no restart, no pause and no notification. Only when the app has no such window
+        // does the PauseOnly below stand.
+        if refined == DeadSourceAction::PauseOnly && window_uncapturable_here(&facts) {
+            if !facts.uncapturable_this_process {
+                self.capture_ctx.judge_window_uncapturable(
+                    hwnd,
+                    "an owned window that stayed dead while another window of the app \
+                     captured fine in this process",
+                );
+            }
+            if self.capture_ctx.fall_back_from_uncapturable_window() {
+                return (DeadSourceAction::Wait, Some(identity), true);
+            }
+        }
 
         if refined == DeadSourceAction::Wait {
             // Only just bound: the app's dead clock belongs to the previous window.
@@ -3322,7 +3432,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                 }
             }
         }
-        (refined, Some(identity))
+        (refined, Some(identity), false)
     }
 
     /// Pause recording (video + keylog, the idle-pause machinery) because the active capture
@@ -4928,7 +5038,15 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     // in-place (deduped on HWND). Runs before the monitor fit so the fit derives
                     // geometry from whatever window ends up bound. No-op elsewhere.
                     #[cfg(target_os = "windows")]
-                    self.capture_ctx.apply_focused_window_to_active();
+                    if self.capture_ctx.apply_focused_window_to_active() {
+                        // PDOOM-1977: it moved the capture off a window WGC cannot capture. The
+                        // app's dead clock ran on that window, so restart it: otherwise a
+                        // watchdog tick landing in the new window's first black frames would read
+                        // the old window's dead time and restart the agent.
+                        if let Some(app) = self.capture_ctx.active_capture_app() {
+                            self.capture_dead_since.remove(app);
+                        }
+                    }
                     // Monitor fit + follow-focus for the active source: Windows/Linux place the
                     // per-app window at its on-monitor position; macOS fits the per-app or the
                     // full-display source into the canvas and retargets it to the display holding
@@ -7001,6 +7119,9 @@ mod tests {
                 other_window_dead: true,
                 window_stayed_dead: true,
                 already_alerted: true,
+                uncapturable_this_process: true,
+                other_window_ready: true,
+                window_ready_before: true,
             };
             for a in [
                 DeadSourceAction::Wait,
@@ -7233,6 +7354,11 @@ mod tests {
                         && self.dead_since_ready.iter().any(|w| w != window),
                     window_stayed_dead: self.dead_since_ready.contains(window),
                     already_alerted: self.alerted,
+                    // The #137 ladder on its own: no in-process window evidence (PDOOM-1977's
+                    // facts are replayed in `pdoom_1977_*` below).
+                    uncapturable_this_process: false,
+                    other_window_ready: false,
+                    window_ready_before: false,
                 };
                 let refined = refine_dead_action_for_window(&action, f);
                 match refined {
@@ -7387,6 +7513,185 @@ mod tests {
             e.on_ready(Some(NX_MAIN));
             assert!(e.dead_since_ready.is_empty() && e.ready_this_process);
         }
+
+        /// PDOOM-1977: a window this process judged uncapturable (WGC refused it) never
+        /// restarts the agent or reaches the reboot prompt, whatever else is known; the
+        /// non-escalating actions pass through.
+        #[test]
+        fn pdoom_1977_uncapturable_window_never_restarts_or_alerts() {
+            let refused = DeadWindowFacts {
+                uncapturable_this_process: true,
+                ..facts()
+            };
+            for f in [
+                refused,
+                DeadWindowFacts {
+                    owned: true,
+                    ..refused
+                },
+                DeadWindowFacts {
+                    other_window_dead: true,
+                    already_alerted: true,
+                    ..refused
+                },
+                DeadWindowFacts {
+                    window_stayed_dead: false,
+                    ..refused
+                },
+            ] {
+                for a in [DeadSourceAction::Restart, DeadSourceAction::Alert] {
+                    assert_eq!(
+                        refine_dead_action_for_window(&a, f),
+                        DeadSourceAction::PauseOnly
+                    );
+                }
+                assert_eq!(
+                    refine_dead_action_for_window(&DeadSourceAction::Wait, f),
+                    DeadSourceAction::Wait
+                );
+                assert_eq!(
+                    refine_dead_action_for_window(&DeadSourceAction::Hold, f),
+                    DeadSourceAction::Hold
+                );
+            }
+        }
+
+        /// PDOOM-1977: an owned dialog that stays dead while another window of the same app
+        /// captured fine in this process is that dialog, not the stack: no restart, no alert.
+        /// Everything that does not match that shape keeps today's ladder.
+        #[test]
+        fn pdoom_1977_dead_owned_dialog_with_a_live_sibling_does_not_restart() {
+            let dialog = DeadWindowFacts {
+                owned: true,
+                other_window_ready: true,
+                ..facts()
+            };
+            for a in [DeadSourceAction::Restart, DeadSourceAction::Alert] {
+                assert_eq!(
+                    refine_dead_action_for_window(&a, dialog),
+                    DeadSourceAction::PauseOnly
+                );
+            }
+            // A dead UNOWNED main window is the wedge signature: its restart is kept.
+            assert_eq!(
+                refine_dead_action_for_window(
+                    &DeadSourceAction::Restart,
+                    DeadWindowFacts {
+                        owned: false,
+                        ..dialog
+                    }
+                ),
+                DeadSourceAction::Restart
+            );
+            // No other window of the app ever captured here: the first restart is kept (#137).
+            assert_eq!(
+                refine_dead_action_for_window(
+                    &DeadSourceAction::Restart,
+                    DeadWindowFacts {
+                        other_window_ready: false,
+                        ..dialog
+                    }
+                ),
+                DeadSourceAction::Restart
+            );
+            // The dialog itself captured earlier in this process: it is capturable, so its
+            // dead spell is treated as before (restart), never as an uncapturable window.
+            assert_eq!(
+                refine_dead_action_for_window(
+                    &DeadSourceAction::Restart,
+                    DeadWindowFacts {
+                        window_ready_before: true,
+                        ..dialog
+                    }
+                ),
+                DeadSourceAction::Restart
+            );
+            // Stack-wide evidence (another window also stayed dead) keeps the ladder too.
+            let wedge = DeadWindowFacts {
+                other_window_dead: true,
+                ..dialog
+            };
+            assert_eq!(
+                refine_dead_action_for_window(&DeadSourceAction::Restart, wedge),
+                DeadSourceAction::Restart
+            );
+            assert_eq!(
+                refine_dead_action_for_window(&DeadSourceAction::Alert, wedge),
+                DeadSourceAction::Alert
+            );
+        }
+
+        /// PDOOM-1977 field replay: NX reuses two dialog windows under a dozen titles, so the
+        /// title-keyed #137 memory sees a brand-new window every time, and each one earned a
+        /// fresh restart (83 NX restarts, 42 followed by NX dead again within 10 minutes). With
+        /// the in-process facts (the main window captured fine; the dialog handle was judged
+        /// uncapturable once), none of them restarts or prompts for a reboot.
+        #[test]
+        fn pdoom_1977_nx_dialogs_under_churning_titles_never_restart() {
+            const TITLES: [&str; 12] = [
+                "Edge Blend",
+                "Extrude",
+                "Revolve",
+                "Chamfer",
+                "Hole",
+                "Shell",
+                "Draft",
+                "Trim Body",
+                "Unite",
+                "Subtract",
+                "Pattern Feature",
+                "Mirror Feature",
+            ];
+            let mut judged_handles = std::collections::HashSet::new();
+            let (mut restarts, mut alerts) = (0, 0);
+            let mut records = WindowRecords::default();
+            for (i, title) in TITLES.iter().enumerate() {
+                let identity = format!("{title}:NX_SURFACE_WND_DIALOG:ugraf.exe");
+                let hwnd = if i % 2 == 0 { 0x2_0000 } else { 0x3_0000 };
+                let action = dead_source_action(AFTER, true, AFTER, false, false, false);
+                let f = DeadWindowFacts {
+                    restarted_before: records.has(RecordKind::Restarted, &identity, 0),
+                    known_uncapturable: records.has(RecordKind::Uncapturable, &identity, 0),
+                    owned: true,
+                    ready_this_process: true,
+                    uncapturable_this_process: judged_handles.contains(&hwnd),
+                    other_window_ready: true,
+                    ..facts()
+                };
+                match refine_dead_action_for_window(&action, f) {
+                    DeadSourceAction::Restart => {
+                        restarts += 1;
+                        records.insert(RecordKind::Restarted, &identity, 0);
+                    }
+                    DeadSourceAction::Alert => alerts += 1,
+                    DeadSourceAction::PauseOnly => {
+                        judged_handles.insert(hwnd);
+                    }
+                    other => panic!("unexpected {other:?} for {identity}"),
+                }
+            }
+            assert_eq!((restarts, alerts), (0, 0));
+            assert_eq!(judged_handles.len(), 2);
+
+            // Before PDOOM-1977 (no in-process facts) every new title restarted the agent.
+            let mut records = WindowRecords::default();
+            let mut restarts = 0;
+            for title in TITLES {
+                let identity = format!("{title}:NX_SURFACE_WND_DIALOG:ugraf.exe");
+                let action = dead_source_action(AFTER, true, AFTER, false, false, false);
+                let f = DeadWindowFacts {
+                    restarted_before: records.has(RecordKind::Restarted, &identity, 0),
+                    owned: true,
+                    ready_this_process: true,
+                    ..facts()
+                };
+                if refine_dead_action_for_window(&action, f) == DeadSourceAction::Restart {
+                    restarts += 1;
+                    records.insert(RecordKind::Restarted, &identity, 0);
+                }
+            }
+            assert_eq!(restarts, TITLES.len());
+        }
     }
 
     // Windows: throttle contract of the needs-scene window probe (pure, no Win32 — same style
@@ -7433,6 +7738,115 @@ mod tests {
                 cached_window_probe_verdict(&memo, "ugraf", later, NEEDS_SCENE_PROBE_MIN_GAP),
                 None
             );
+        }
+
+        /// The dead-source ladder's window-less verdict for an app, given which probe it uses
+        /// and what windows the app has: strict-enumeration windows, and windows only the
+        /// permissive resolver can bind (a splash or tool window).
+        fn ladder_window_less(needs_scene: bool, strict: bool, permissive: bool) -> bool {
+            match ladder_window_probe(needs_scene) {
+                // `needs_scene_restart_blocked_window_less`: !app_has_strict_window.
+                LadderWindowProbe::Strict => !strict,
+                // !app_has_capturable_window: strict OR permissive.
+                LadderWindowProbe::Bindable => !(strict || permissive),
+            }
+        }
+
+        /// PDOOM-1977: an app with no capture scene is the needs-scene path's. The ladder must
+        /// restart for it exactly when that path would (a strict window exists), and never
+        /// over a permissive-only window, which the needs-scene path declines and the ladder
+        /// used to restart for 12s later anyway.
+        #[test]
+        fn ladder_and_needs_scene_gate_agree_on_sceneless_apps() {
+            const AFTER: Duration = Duration::from_secs(12);
+            for (strict, permissive) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let gate_allows_restart = strict;
+                let window_less = ladder_window_less(true, strict, permissive);
+                for dead_secs in [12, 60, 3600] {
+                    let action = dead_source_action(
+                        Duration::from_secs(dead_secs),
+                        true,
+                        AFTER,
+                        window_less,
+                        false,
+                        false,
+                    );
+                    assert_eq!(
+                        action == DeadSourceAction::Restart,
+                        gate_allows_restart,
+                        "strict={strict} permissive={permissive} dead={dead_secs}s: {action:?}"
+                    );
+                }
+            }
+            // The field case: permissive-only window, no scene. Pause, never restart.
+            assert_eq!(
+                dead_source_action(
+                    Duration::from_secs(60),
+                    true,
+                    AFTER,
+                    ladder_window_less(true, false, true),
+                    false,
+                    false
+                ),
+                DeadSourceAction::PauseOnly
+            );
+        }
+
+        /// An app WITH a scene keeps the PDOOM-1274 probe: a permissive window it can re-bind
+        /// is not window-less.
+        #[test]
+        fn apps_with_a_scene_keep_the_bindable_probe() {
+            assert_eq!(ladder_window_probe(false), LadderWindowProbe::Bindable);
+            assert!(!ladder_window_less(false, false, true));
+            assert!(ladder_window_less(false, false, false));
+        }
+    }
+
+    // PDOOM-1977 (Windows): restart-history timestamps in the future (a clock that ran ahead and
+    // was corrected) no longer defer every restart. Pure parse, both modes pinned.
+    #[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
+    mod restart_history {
+        use super::*;
+
+        const NOW: u64 = 1_800_000_000;
+
+        #[test]
+        fn keeps_the_window_and_drops_garbage() {
+            let body = format!(
+                "{}\n{}\nnot a number\n\n{}\n",
+                NOW - 10,
+                NOW - RESTART_HISTORY_WINDOW.as_secs() - 1,
+                NOW - RESTART_HISTORY_WINDOW.as_secs()
+            );
+            for drop_future in [false, true] {
+                assert_eq!(
+                    recent_restart_timestamps(&body, NOW, drop_future),
+                    vec![NOW - 10, NOW - RESTART_HISTORY_WINDOW.as_secs()]
+                );
+            }
+        }
+
+        #[test]
+        fn future_stamps_are_dropped_on_windows_only() {
+            // The field case: restarts stamped while the clock ran ~2 days ahead.
+            let body = format!("{}\n{}\n{}\n", NOW - 30, NOW + 172_384, NOW);
+            assert_eq!(
+                recent_restart_timestamps(&body, NOW, true),
+                vec![NOW - 30, NOW]
+            );
+            // Unchanged where the gate is off (macOS keeps its behavior).
+            assert_eq!(
+                recent_restart_timestamps(&body, NOW, false),
+                vec![NOW - 30, NOW + 172_384, NOW]
+            );
+            assert_eq!(DROP_FUTURE_RESTART_TIMESTAMPS, cfg!(target_os = "windows"));
+        }
+
+        #[test]
+        fn a_history_entirely_in_the_future_reads_as_quiet() {
+            let body = format!("{}\n{}\n", NOW + 172_000, NOW + 172_384);
+            assert!(recent_restart_timestamps(&body, NOW, true).is_empty());
         }
     }
 

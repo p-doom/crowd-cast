@@ -238,6 +238,32 @@ pub(crate) fn window_owner(hwnd: isize) -> isize {
     unsafe { GetWindow(hwnd as *mut c_void, GW_OWNER) as isize }
 }
 
+/// The owners of `hwnd`, nearest first (a dialog's owner, that owner's owner, ...), at most
+/// `max` of them. Where follow-focus falls back to when WGC refuses an owned window
+/// (PDOOM-1977).
+pub(crate) fn owner_chain(hwnd: isize, max: usize) -> Vec<isize> {
+    let mut chain = Vec::new();
+    let mut current = hwnd;
+    while chain.len() < max {
+        let owner = window_owner(current);
+        if owner == 0 || owner == hwnd || chain.contains(&owner) {
+            break;
+        }
+        chain.push(owner);
+        current = owner;
+    }
+    chain
+}
+
+/// The window class of `hwnd` (empty when it cannot be read, e.g. the window is gone). Half
+/// of the key that remembers a window WGC refused (PDOOM-1977): the class tells a recycled
+/// HWND apart, while the title (which Siemens NX churns on one dialog window) is left out.
+pub(crate) fn window_class(hwnd: isize) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd as *mut c_void, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
 /// One-line description of a single (bound) window for the dead-with-window diagnostic
 /// (#137): class, title, size, owner, cloaked, minimized, visible, foreground. Enough to find
 /// the WGC-level reason a titled, visible window never delivers frames from shipped logs.
