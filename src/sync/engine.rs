@@ -151,7 +151,12 @@ fn restart_process() -> ! {
             .env(crate::single_instance_win::HANDOFF_ENV, "1")
             .spawn()
             .expect("Failed to restart process");
-        std::process::exit(0);
+        // End this process outright instead of std::process::exit. A restart usually follows a
+        // hung OBS call, and the normal exit then often never finished (DLL teardown): the old
+        // process lived on for hours, still holding the recording file and the encoder, and the
+        // next stop hung too (PDOOM-1552). Everything the replacement needs (segment manifest,
+        // recording state) is already on disk.
+        crate::single_instance_win::terminate_current_process(0);
     }
 }
 

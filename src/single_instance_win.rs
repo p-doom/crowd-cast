@@ -69,6 +69,19 @@ fn acquire_named(name: &str, wait: Duration) -> bool {
     }
 }
 
+/// End this process right away, without the normal exit path (no DLL teardown, which can
+/// deadlock after a hung OBS call). Waits briefly first so the log writer can flush the lines
+/// that explain the exit.
+pub fn terminate_current_process(code: u32) -> ! {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    std::thread::sleep(Duration::from_millis(200));
+    unsafe {
+        let _ = TerminateProcess(GetCurrentProcess(), code);
+    }
+    // TerminateProcess on the current process does not return; fall back just in case.
+    std::process::exit(code as i32)
+}
+
 /// Tell the user who just started crowd-cast that it is already running, and where to find
 /// it. Blocks until the message is dismissed.
 pub fn show_already_running() {
