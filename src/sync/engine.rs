@@ -144,8 +144,11 @@ fn restart_process() -> ! {
 
     #[cfg(not(unix))]
     {
+        // The replacement waits for this process to exit before it starts recording, instead
+        // of reporting itself as a second agent (single_instance_win.rs).
         std::process::Command::new(&exe)
             .args(&args)
+            .env(crate::single_instance_win::HANDOFF_ENV, "1")
             .spawn()
             .expect("Failed to restart process");
         std::process::exit(0);
