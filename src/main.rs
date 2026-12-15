@@ -16,6 +16,8 @@ mod crash;
 // Windows-only native-crash & session diagnostics (PDOOM-1448).
 #[cfg(target_os = "windows")]
 mod crash_win;
+#[cfg(target_os = "windows")]
+mod single_instance_win;
 mod data;
 mod input;
 mod installer;
@@ -368,6 +370,34 @@ fn main() -> Result<()> {
                     eprintln!("Failed to install focus extension: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+    }
+
+    // Windows: one agent per session. A launch while an agent is already running (its tray
+    // icon is often in the hidden-icons overflow) tells the user and exits instead of starting
+    // a second recorder. The agent's own relaunches (the watchdog restart, the post-setup
+    // relaunch) wait for the process they replace instead.
+    #[cfg(target_os = "windows")]
+    {
+        let handoff = std::env::var_os(single_instance_win::HANDOFF_ENV).is_some()
+            || std::env::var_os(POST_SETUP_ENV).is_some();
+        std::env::remove_var(single_instance_win::HANDOFF_ENV);
+        let wait = if handoff {
+            single_instance_win::HANDOFF_WAIT
+        } else {
+            single_instance_win::LAUNCH_WAIT
+        };
+        if !single_instance_win::acquire(wait) {
+            if handoff {
+                warn!(
+                    "The agent this relaunch replaces is still running after {:?}; starting anyway",
+                    wait
+                );
+            } else {
+                info!("Another crowd-cast agent is already running in this session; exiting");
+                single_instance_win::show_already_running();
+                return Ok(());
             }
         }
     }
