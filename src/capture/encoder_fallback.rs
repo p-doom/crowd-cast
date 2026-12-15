@@ -5,7 +5,9 @@
 //! working: on some Intel laptops QSV HEVC is listed and then rejected by the driver at
 //! start (`MFX_ERR_UNSUPPORTED`), so recording never started. When `obs_output_start`
 //! fails we rebuild the output with the next option, in this order:
-//!   1. today's pick, with today's settings (so working machines behave exactly as before);
+//!   1. today's pick, with today's settings (so working machines behave exactly as before),
+//!      except that x264, the pick when no hardware encoder is listed, uses preset veryfast
+//!      at the same CRF (PDOOM-1552);
 //!   2. if that pick is QSV: the same encoder with lookahead off (`latency = "ultra-low"`,
 //!      `bframes = 0`);
 //!   3. the same vendor's H.264 hardware encoder, default settings;
@@ -87,6 +89,9 @@ impl EncoderOption {
 
     fn describe(&self) -> String {
         match self {
+            EncoderOption::Default { id } if default_uses_x264_veryfast(id) => {
+                format!("{} (veryfast)", id)
+            }
             EncoderOption::Default { id } => format!("{} (default settings)", id),
             EncoderOption::QsvLookaheadOff { id } => {
                 format!("{} (latency=ultra-low, bframes=0)", id)
@@ -126,6 +131,15 @@ pub(super) fn default_pick(candidates: &[String], available: &[String]) -> Strin
         .find(|c| available.contains(c))
         .cloned()
         .unwrap_or_else(|| X264_ID.to_string())
+}
+
+/// Whether the `Default` option is built as x264 at preset veryfast, same CRF, instead of
+/// today's path (PDOOM-1552). With no hardware encoder listed, today's path falls back to x264
+/// at the hardware preset's x264 equivalent ("medium" for Balanced), which cannot keep up in
+/// real time at 1080p30 on those CPUs: 27.6% of x264 segment stops hung, and hung segments
+/// held only 64-271 s of their 300 s. A hardware pick keeps today's path exactly.
+pub(super) fn default_uses_x264_veryfast(default_id: &str) -> bool {
+    default_id == X264_ID
 }
 
 fn is_qsv(id: &str) -> bool {
@@ -800,6 +814,27 @@ mod tests {
         assert_eq!(d, "obs_x264");
         let chain = build_chain(&d, &avail, VideoEncoderOverride::Auto);
         assert_eq!(keys(&chain), ids(&["default:obs_x264", "x264_veryfast"]));
+    }
+
+    #[test]
+    fn only_a_box_without_hardware_encoders_gets_x264_veryfast() {
+        let hardware_boxes = [
+            ids(&["obs_qsv11_hevc", "obs_qsv11_v2", "obs_x264"]),
+            ids(&["obs_nvenc_hevc_tex", "obs_nvenc_h264_tex", "obs_x264"]),
+            ids(&["h265_texture_amf", "h264_texture_amf", "obs_x264"]),
+            // Only a vendor's software path listed: still not x264, so today's path.
+            ids(&["obs_qsv11_hevc_soft", "obs_x264"]),
+        ];
+        for avail in &hardware_boxes {
+            let d = default_pick(&hevc_candidates(), avail);
+            assert!(!default_uses_x264_veryfast(&d), "{} keeps today's path", d);
+        }
+        let d = default_pick(&hevc_candidates(), &ids(&["obs_x264", "ffmpeg_openh264"]));
+        assert!(default_uses_x264_veryfast(&d));
+        assert_eq!(
+            EncoderOption::Default { id: d }.describe(),
+            "obs_x264 (veryfast)"
+        );
     }
 
     #[test]

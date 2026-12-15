@@ -267,7 +267,8 @@ impl RecordingOutput {
     }
 
     /// Windows: build the output for one option of the encoder fallback chain (#175).
-    /// `Default` is exactly `new` (today's path); the others differ only in the video
+    /// `Default` is exactly `new` (today's path), except with no hardware encoder, where it is
+    /// x264 `veryfast` at the configured CRF (PDOOM-1552); the others differ only in the video
     /// encoder: a pinned encoder id, extra settings, or x264 `veryfast` CBR.
     #[cfg(target_os = "windows")]
     pub(super) fn new_for_encoder_option(
@@ -297,6 +298,18 @@ impl RecordingOutput {
         let obs_path = ObsPath::new(output_path_str);
 
         let builder = match option {
+            // No hardware encoder: today's path would run x264 at preset "medium", too slow
+            // for real time (see default_uses_x264_veryfast). Same CRF, preset veryfast.
+            EncoderOption::Default { id }
+                if super::encoder_fallback::default_uses_x264_veryfast(id) =>
+            {
+                info!("No hardware video encoder; using x264 veryfast at the configured CRF (PDOOM-1552)");
+                let mut b = base(context, obs_path).x264_encoder(X264Preset::VeryFast);
+                if let Some(crf) = config.crf {
+                    b = b.crf(crf);
+                }
+                b
+            }
             EncoderOption::Default { .. } => return Self::new(context, output_path, config),
             EncoderOption::QsvLookaheadOff { id } => {
                 // Same preset/CRF handling as today's pick (QSV has no CRF, so CBR; the codec
