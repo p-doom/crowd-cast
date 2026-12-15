@@ -306,10 +306,12 @@ unsafe extern "system" fn session_wndproc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    };
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION, WM_WTSSESSION_CHANGE,
-        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
 
     match msg {
