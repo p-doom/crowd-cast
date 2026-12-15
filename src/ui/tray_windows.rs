@@ -8,6 +8,8 @@
 //! `TrayApp::run()` runs on the main thread, so we build the icon in `init()`
 //! and pump the thread's message queue in `poll()`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -15,6 +17,16 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use super::platform_tray::{
     PlatformTray, PlatformTrayPoll, TrayAction, TrayDisplayState, TrayIconPaths, TrayIconState,
 };
+
+/// Set (via `request_tray_exit`) when Windows Restart Manager asks the agent to close so
+/// an installer can replace its files. `poll()` consumes it and returns `Exit`.
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the running tray to exit its loop. Called from the session-end watcher in
+/// `crash_win.rs` (PDOOM-1929).
+pub fn request_tray_exit() {
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+}
 
 // Stable menu-item ids so menu clicks map deterministically to actions.
 const ID_START: &str = "cc.start";
@@ -145,6 +157,10 @@ impl PlatformTray for WindowsTray {
     }
 
     fn poll(&mut self) -> PlatformTrayPoll {
+        if EXIT_REQUESTED.swap(false, Ordering::SeqCst) {
+            return PlatformTrayPoll::Exit;
+        }
+
         // Pump pending Win32 messages so tray-icon/muda can process clicks.
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::{

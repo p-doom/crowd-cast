@@ -35,6 +35,12 @@ fn remote_log_name(local_name: &str) -> Option<String> {
     if local_name == "crash.log" {
         return Some(local_name.to_string());
     }
+    // Windows: the installer copies its Setup log here as `install-<time>.log`, so failed
+    // updates show up in the fleet logs (PDOOM-1973).
+    #[cfg(target_os = "windows")]
+    if local_name.starts_with("install-") && local_name.ends_with(".log") {
+        return Some(local_name.to_string());
+    }
     let date = local_name.strip_prefix("crowd-cast.log.")?;
     if date.is_empty() {
         return None;
@@ -179,6 +185,16 @@ mod tests {
     #[test]
     fn crash_log_ships_as_is() {
         assert_eq!(remote_log_name("crash.log").as_deref(), Some("crash.log"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn installer_log_ships_as_is() {
+        assert_eq!(
+            remote_log_name("install-2026-12-15-161502.log").as_deref(),
+            Some("install-2026-12-15-161502.log")
+        );
+        assert_eq!(remote_log_name("install-notes.txt"), None);
     }
 
     #[test]

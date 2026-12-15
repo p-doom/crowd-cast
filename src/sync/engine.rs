@@ -985,6 +985,11 @@ fn watchdog_sleeps(timeout: Duration, warn_after: Option<Duration>) -> (Option<D
     }
 }
 
+/// Windows: set once the engine starts its shutdown (`EngineCommand::Shutdown`), so the stop
+/// watchdog exits instead of relaunching the agent. See [`obs_call_with_watchdog_timeout`].
+#[cfg(target_os = "windows")]
+static SHUTDOWN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
 /// [`obs_call_with_watchdog`] with an explicit `timeout`, and an optional `warn_after` at which a
 /// still-running call logs a warning (no restart). `warn_after: None` (or one that is not below
 /// `timeout`) behaves exactly like the plain watchdog: one sleep of `timeout`, then restart.
@@ -1017,6 +1022,20 @@ where
         }
         std::thread::sleep(restart_sleep);
         if !completed_clone.load(AtomicOrdering::SeqCst) {
+            // Windows: a stop that hangs while the agent is shutting down (Quit, an update, an
+            // installer closing us) must end the process, not relaunch it. A relaunched agent
+            // undoes the Quit and holds the files an update installer is about to replace
+            // (PDOOM-1973). The segment was registered for upload before the stop, so the next
+            // launch recovers it.
+            #[cfg(target_os = "windows")]
+            if SHUTDOWN_IN_PROGRESS.load(AtomicOrdering::SeqCst) {
+                error!(
+                    "OBS call '{}' hung for {:?} during shutdown — exiting without a restart",
+                    desc, timeout
+                );
+                crate::crash::clear_run_marker();
+                std::process::exit(0);
+            }
             error!(
                 "OBS call '{}' hung for {:?} — restarting process",
                 desc, timeout
@@ -4782,6 +4801,8 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         }
                         EngineCommand::Shutdown => {
                             info!("Shutdown command received");
+                            #[cfg(target_os = "windows")]
+                            SHUTDOWN_IN_PROGRESS.store(true, AtomicOrdering::SeqCst);
                             self.input_backend.stop();
                             self.stop_recording().await?;
                             self.flush_upload_buffer();

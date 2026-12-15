@@ -161,7 +161,9 @@ unsafe fn module_for_address(address: usize) -> Option<String> {
 /// Spawn a background thread that owns a hidden top-level window so we receive
 /// `WM_QUERYENDSESSION`/`WM_ENDSESSION` (part 4). On session end we log a
 /// logoff/shutdown breadcrumb and clear the run marker, so an OS-driven session end
-/// stops looking like a native crash.
+/// stops looking like a native crash. The same window gets Restart Manager's close
+/// request (`ENDSESSION_CLOSEAPP`) when an installer replaces our files; that one shuts
+/// the agent down.
 pub fn watch_session_end() {
     if std::thread::Builder::new()
         .name("session-end-watch".into())
@@ -251,13 +253,22 @@ unsafe extern "system" fn session_wndproc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        DefWindowProcW, ENDSESSION_CLOSEAPP, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
 
     match msg {
         // Grant the session end (do not block logoff/shutdown).
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
+            // ENDSESSION_CLOSEAPP: not a logoff. Restart Manager is closing us so an installer
+            // (an auto-update or a manual reinstall) can replace our files. Shut down like a tray
+            // Quit; Restart Manager waits for the process to exit. Ignoring this left the agent
+            // running and the install aborted (PDOOM-1929, PDOOM-1973).
+            if wparam.0 != 0 && (lparam.0 as u32) & ENDSESSION_CLOSEAPP != 0 {
+                info!("Restart Manager asked the agent to close (installer); shutting down");
+                crate::request_close_for_install();
+                return LRESULT(0);
+            }
             // wParam != 0 means the session is actually ending.
             if wparam.0 != 0 {
                 let sep = "=".repeat(80);

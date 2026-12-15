@@ -140,7 +140,6 @@ jobs:
         env:
           ED_PRIVATE_KEY: ${{ secrets.CROWD_CAST_ED_PRIVATE_KEY }}
         run: |
-          $v   = "${{ steps.ver.outputs.marketing }}"
           $bv  = "${{ steps.ver.outputs.buildVersion }}"
           $tag = "${{ steps.ver.outputs.tag }}"
           $installer = "dist/crowd-cast-setup.exe"
@@ -148,7 +147,10 @@ jobs:
           $keyFile = Join-Path $env:RUNNER_TEMP 'ed25519.key'
           [System.IO.File]::WriteAllText($keyFile, $env:ED_PRIVATE_KEY, (New-Object System.Text.UTF8Encoding($false)))
           try {
-            pwsh scripts/generate-appcast-win.ps1 -InstallerPath $installer -Version $v -BuildVersion $bv -DownloadUrl $url -PrivateKeyFile $keyFile -OutFile dist/appcast-win.xml
+            # -Version is the shortVersionString WinSparkle shows. Use the full build: with
+            # just the marketing version, the prompt read "1.0.9 is now available (you have
+            # 1.0.9.29)", which looks like the same version (PDOOM-1973).
+            pwsh scripts/generate-appcast-win.ps1 -InstallerPath $installer -Version $bv -BuildVersion $bv -DownloadUrl $url -PrivateKeyFile $keyFile -OutFile dist/appcast-win.xml
           } finally {
             Remove-Item $keyFile -Force -ErrorAction SilentlyContinue
           }

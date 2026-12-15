@@ -42,6 +42,8 @@ pub use notifications::show_window_uncapturable_notification;
 pub use tray::*;
 #[cfg(target_os = "linux")]
 pub use tray_linux::request_tray_exit;
+#[cfg(target_os = "windows")]
+pub use tray_windows::request_tray_exit;
 pub use updater::UpdaterController;
 
 /// Register the Windows notification identity (AUMID + Start Menu shortcut) so

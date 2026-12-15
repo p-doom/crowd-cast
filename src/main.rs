@@ -107,6 +107,21 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows::Win32
     }
 }
 
+/// Windows Restart Manager asked us to close (an installer wants to replace our files):
+/// shut down like a tray Quit. Mark the exit intentional, stop the recording so the segment
+/// is finalized, and break the tray loop so main() joins the engine and exits. Called from
+/// the session-end watcher in `crash_win.rs` (PDOOM-1929).
+#[cfg(windows)]
+pub(crate) fn request_close_for_install() {
+    INTENTIONAL_EXIT.store(true, Ordering::SeqCst);
+    if let Ok(guard) = WIN_CMD_SENDER.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.try_send(EngineCommand::Shutdown);
+        }
+    }
+    ui::request_tray_exit();
+}
+
 /// Windows power-event callback: on resume from suspend, ask the engine to restart the recording
 /// fresh so keylog and video re-zero together (a recording that straddled a suspend has corrupt
 /// timestamps). Registered via `PowerRegisterSuspendResumeNotification` with `DEVICE_NOTIFY_CALLBACK`.
@@ -197,6 +212,14 @@ fn main() -> Result<()> {
     }
 
     info!("crowd-cast Agent starting...");
+
+    // Windows: log the full build (e.g. 1.0.9.34) so fleet logs show which build each recorder
+    // runs. Upload paths and every other line carry only the marketing version (PDOOM-1973).
+    #[cfg(target_os = "windows")]
+    info!(
+        "Build: {}",
+        option_env!("CROWD_CAST_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    );
 
     // On Windows, register our notification identity (AUMID + Start Menu
     // shortcut) so toasts are branded as crowd-cast rather than PowerShell.
