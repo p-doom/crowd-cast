@@ -1765,6 +1765,18 @@ pub struct SyncEngine {
     last_resume_restart_at: Option<Instant>,
     /// Whether we're currently auto-paused due to idle (vs user-initiated pause)
     idle_paused: bool,
+    /// Windows: the session is locked. Recording is paused and input is dropped until unlock
+    /// (PDOOM-1930).
+    #[cfg(target_os = "windows")]
+    session_locked: bool,
+    /// Windows: this process set up its capture while the session was locked, so restart for
+    /// a fresh capture at unlock. A capture created on the lock screen recorded black after
+    /// unlock until the next restart (PDOOM-1930).
+    #[cfg(target_os = "windows")]
+    restart_on_unlock: bool,
+    /// Windows: when the lock state was last re-checked while locked (see poll_session_lock).
+    #[cfg(target_os = "windows")]
+    last_lock_check: Instant,
     /// Whether we're currently auto-paused because the active capture source is dead /
     /// window-less (PDOOM-1274/913). Distinct from `idle_paused` on purpose: an idle pause is
     /// resumed by user input (`resume_from_idle`), but a dead-capture pause must resume ONLY
@@ -2036,6 +2048,12 @@ unintended app video."
             #[cfg(not(target_os = "macos"))]
             last_resume_restart_at: None,
             idle_paused: false,
+            #[cfg(target_os = "windows")]
+            session_locked: false,
+            #[cfg(target_os = "windows")]
+            restart_on_unlock: false,
+            #[cfg(target_os = "windows")]
+            last_lock_check: Instant::now(),
             capture_dead_paused: false,
             idle_timeout,
             pause_uploads_on_idle,
@@ -4411,6 +4429,16 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             }
         }
 
+        // Windows: started while the session is locked (a restart after waking, before the user
+        // unlocked). Pause, and restart at unlock so the capture is set up on the desktop
+        // instead of the lock screen (PDOOM-1930).
+        #[cfg(target_os = "windows")]
+        if crate::crash_win::session_is_locked() == Some(true) {
+            info!("Session is locked at startup; pausing until unlock, then restarting for a fresh capture");
+            self.restart_on_unlock = true;
+            self.handle_session_locked();
+        }
+
         // Recover pending uploads from previous session
         if self.uploader.is_configured() {
             let mut pending = read_pending_uploads();
@@ -4800,6 +4828,10 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 }
                             }
                         }
+                        #[cfg(target_os = "windows")]
+                        EngineCommand::SessionLocked => self.handle_session_locked(),
+                        #[cfg(target_os = "windows")]
+                        EngineCommand::SessionUnlocked => self.handle_session_unlocked().await,
                         EngineCommand::ResumeFromSuspend => {
                             // Primary resume signal from the OS power-event listeners (Windows/
                             // Linux). Restart the recording fresh so keylog and video re-zero
@@ -4850,6 +4882,9 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
 
                 // Poll frontmost app and check for display changes
                 _ = poll_timer.tick() => {
+                    #[cfg(target_os = "windows")]
+                    self.poll_session_lock().await;
+
                     // Windows/Linux resume-from-suspend handling. The poll loop ticks every
                     // poll_interval (~100ms); a tick that is wildly late in WALL-CLOCK terms means
                     // the process was frozen — i.e. the system slept. A recording that straddles a
@@ -6282,6 +6317,74 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         let _ = (reset_ok, recording_restored);
     }
 
+    /// Windows: the session was locked. Pause the recording like an idle pause, so the first
+    /// input after unlock resumes it; until then input is dropped (handle_input_event).
+    /// Before this the lock screen was recorded, including password entry, until the 120 s
+    /// idle pause (PDOOM-1930).
+    #[cfg(target_os = "windows")]
+    fn handle_session_locked(&mut self) {
+        if self.session_locked {
+            return;
+        }
+        self.session_locked = true;
+        self.last_lock_check = Instant::now();
+        if self.current_session.is_none() || self.is_paused {
+            info!("Session locked");
+            return;
+        }
+        info!("Session locked; pausing recording");
+        self.idle_paused = true;
+        if !self.pause_recording() {
+            // Same as a failed idle pause: still recording, so don't claim the pause. Input
+            // stays dropped while locked, and poll_session_lock retries the pause.
+            warn!("Pause on lock did not take; still recording, input dropped until unlock");
+            self.idle_paused = false;
+        }
+    }
+
+    /// Windows: the session was unlocked. If this process set up its capture while locked,
+    /// restart for a fresh one (PDOOM-1930); otherwise the next input resumes recording.
+    #[cfg(target_os = "windows")]
+    async fn handle_session_unlocked(&mut self) {
+        if !self.session_locked {
+            return;
+        }
+        self.session_locked = false;
+        if self.restart_on_unlock {
+            info!("Session unlocked; restarting for a capture set up on the desktop (PDOOM-1930)");
+            self.input_backend.stop();
+            self.stop_recording().await.ok();
+            restart_process(); // spawns a replacement and exits; never returns
+        }
+        info!("Session unlocked; recording resumes on the next input");
+    }
+
+    /// Windows: while locked, re-check the lock state every 2 s, so a missed unlock
+    /// notification can't keep the recording paused. An unknown state counts as unlocked.
+    #[cfg(target_os = "windows")]
+    async fn poll_session_lock(&mut self) {
+        if !self.session_locked || self.last_lock_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_lock_check = Instant::now();
+        if crate::crash_win::session_is_locked() != Some(true) {
+            info!("Session no longer locked (unlock seen by polling)");
+            self.handle_session_unlocked().await;
+            return;
+        }
+        // Still locked. If the pause on lock did not take (OBS refuses a pause before the
+        // first frame is encoded, PDOOM-1450), try again rather than record the lock screen
+        // until the idle timeout.
+        if self.current_session.is_some() && !self.is_paused {
+            self.idle_paused = true;
+            if self.pause_recording() {
+                info!("Recording paused on the second try while locked");
+            } else {
+                self.idle_paused = false;
+            }
+        }
+    }
+
     /// Handle idle timeout - pause recording when user is inactive
     ///
     /// Called when no input event has been recorded
@@ -6452,6 +6555,13 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
 
     /// Handle an input event
     async fn handle_input_event(&mut self, event: InputEvent) {
+        // Windows: nothing typed while the session is locked is recorded (the lock screen takes
+        // the password), and it must not resume the paused recording (PDOOM-1930).
+        #[cfg(target_os = "windows")]
+        if self.session_locked {
+            return;
+        }
+
         let mut transition_target = None;
 
         // Auto-resume from idle only when frontmost app is capturable
