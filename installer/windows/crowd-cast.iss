@@ -138,6 +138,14 @@ begin
   end;
 end;
 
+// Present while this Setup runs. The agent quits on Restart Manager's close request
+// only while it exists, so a close request from another installer (a GPU driver
+// replacing a DLL that OBS has loaded) doesn't stop the recording (crash_win.rs).
+function InstallerMarker(): String;
+begin
+  Result := ExpandConstant('{localappdata}\crowd-cast\agent\data\installer-running');
+end;
+
 // Runs before Setup asks Restart Manager to close apps that hold our files. A silent
 // install is an auto-update: the agent started this installer and is quitting, which
 // takes up to about 15 s (it stops the recording first). Restart Manager gave up on
@@ -149,6 +157,8 @@ var
   Waited: Integer;
 begin
   Result := '';
+  if DirExists(ExtractFileDir(InstallerMarker())) then
+    SaveStringToFile(InstallerMarker(), GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':'), False);
   if not WizardSilent then
     Exit;
   Waited := 0;
@@ -175,6 +185,7 @@ var
   LogDir: String;
   Src, Dst: TFileStream;
 begin
+  DeleteFile(InstallerMarker());
   LogDir := ExpandConstant('{localappdata}\crowd-cast\agent\data\Logs');
   if (ExpandConstant('{log}') = '') or not DirExists(LogDir) then
     Exit;
