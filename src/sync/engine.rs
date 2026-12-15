@@ -4846,6 +4846,12 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         }
                     }
 
+                    // Windows: an encoder that failed to encode leaves the recording dead;
+                    // restart into the next encoder instead of waiting for a hung stop
+                    // (PDOOM-1940). Returns only when not restarting.
+                    #[cfg(target_os = "windows")]
+                    self.check_encode_failure().await;
+
                     self.poll_frontmost_app().await;
                     // Windows follow-focus: if the foreground window changed to a different
                     // window of the SAME active app, re-point the window_capture source to it
@@ -5267,6 +5273,45 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             }
         }
         Ok(())
+    }
+
+    /// Windows: act on a video encoder that started but then failed to encode (PDOOM-1940).
+    /// libobs stops the output at the failed frame, so the recording is dead from there, and
+    /// stopping it gracefully tends to hang until the stop watchdog restarts the process. The
+    /// failure is already saved (see `encoder_fallback`), so restart now the way a resume does
+    /// (segment persisted, no OBS stop) and the fresh process starts with the next encoder
+    /// option. Restarts only when the failure was newly saved: at most once per option, and
+    /// never into the same encoder again.
+    #[cfg(target_os = "windows")]
+    async fn check_encode_failure(&mut self) {
+        let Some(failure) = crate::capture::take_encode_failure() else {
+            return;
+        };
+        if self.current_session.is_none() {
+            info!(
+                "Encoder {} failed to encode with no recording running; not restarting",
+                failure.encoder_id
+            );
+            return;
+        }
+        if !failure.restart_helps {
+            error!(
+                "Encoder {} failed to encode, but a restart would start with it again; not restarting",
+                failure.encoder_id
+            );
+            return;
+        }
+        warn!(
+            "Encoder {} failed to encode; remembering it as broken for {} days and restarting with the next encoder",
+            failure.encoder_id,
+            crate::capture::FAILED_ENCODER_TTL_DAYS
+        );
+        self.input_backend.stop();
+        if let Err(e) = self.persist_segment_without_stopping_output().await {
+            error!("Encoder failure restart: failed to persist the current segment: {}", e);
+        }
+        write_recording_state(PersistedRecordingState::Recording);
+        restart_process(); // spawns a replacement and exits; never returns
     }
 
     /// Start recording

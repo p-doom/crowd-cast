@@ -14,10 +14,20 @@
 //! rest of the process, and options that failed before it in the same attempt are skipped
 //! from then on. When every option fails nothing is remembered and the caller sees the same
 //! error as before.
+//!
+//! An option can also start fine and then fail to encode (PDOOM-1940): libobs logs
+//! `encode failed` / `Error encoding with encoder` and stops the output, and stopping it
+//! later tends to hang until the stop watchdog restarts the process. On a QSV-only laptop
+//! whose QSV HEVC broke after a driver change, every restart picked QSV HEVC again: dozens of
+//! restarts a day and no video. The libobs log hook (`obs_log`) reports those lines here; the
+//! running output's option is then saved as broken for `FAILED_ENCODER_TTL_SECS` (7 days, so
+//! a driver fix brings it back) in `failed_video_encoders` in the data dir. Every later start,
+//! in this process or after a restart, skips it (never x264, the last resort), and the engine
+//! restarts the process once for it (see `take_encode_failure`).
 
-use std::collections::HashSet;
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -34,6 +44,13 @@ pub(super) const X264_ID: &str = "obs_x264";
 const QSV_H264_ID: &str = "obs_qsv11_v2";
 /// Upper bound on encoder options tried per recording start.
 const MAX_ATTEMPTS: usize = 4;
+/// How long an option that failed to encode is skipped (PDOOM-1940).
+pub(super) const FAILED_ENCODER_TTL_SECS: u64 = 7 * 24 * 3600;
+/// The same, in days, for log lines.
+pub const FAILED_ENCODER_TTL_DAYS: u64 = FAILED_ENCODER_TTL_SECS / (24 * 3600);
+/// libobs-simple's name for the recording's video encoder. libobs and the encoder plugins put
+/// it in their error lines, which tells a video encoder failure from an audio encoder one.
+const VIDEO_ENCODER_NAME_QUOTED: &str = "'simple_video'";
 
 /// One way to configure the recording's video encoder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,8 +76,6 @@ impl EncoderOption {
         }
     }
 
-    // Only the debug-build failure injection reads this outside tests.
-    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub(super) fn encoder_id(&self) -> &str {
         match self {
             EncoderOption::Default { id }
@@ -254,6 +269,272 @@ pub fn set_video_encoder_override(raw: Option<&str>) {
     let _ = OVERRIDE.set(parsed);
 }
 
+/// Whether a failure stamped `ts` still counts at `now`. Also drops a stamp more than a TTL in
+/// the future, so a clock that jumped back cannot pin an option as broken (PDOOM-1940).
+fn failure_fresh(ts: u64, now: u64) -> bool {
+    now.saturating_sub(ts) <= FAILED_ENCODER_TTL_SECS
+        && ts.saturating_sub(now) <= FAILED_ENCODER_TTL_SECS
+}
+
+/// Options that failed to encode after their output started, with when (unix seconds).
+/// Stored as `option_key<TAB>unix_secs` lines so a restarted process skips them too
+/// (PDOOM-1940). All I/O fails soft: an unreadable file reads as empty (today's chain).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct FailedEncoders {
+    entries: HashMap<String, u64>,
+}
+
+impl FailedEncoders {
+    /// Parse the file body, dropping malformed lines and failures that no longer count at `now`.
+    pub(super) fn parse(body: &str, now: u64) -> Self {
+        let mut entries = HashMap::new();
+        for line in body.lines() {
+            let mut parts = line.splitn(2, '\t');
+            let (Some(key), Some(ts)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let Ok(ts) = ts.trim().parse::<u64>() else {
+                continue;
+            };
+            if key.is_empty() || !failure_fresh(ts, now) {
+                continue;
+            }
+            entries.insert(key.to_string(), ts);
+        }
+        Self { entries }
+    }
+
+    pub(super) fn serialize(&self) -> String {
+        let mut lines: Vec<String> = self
+            .entries
+            .iter()
+            .map(|(key, ts)| format!("{}\t{}\n", key, ts))
+            .collect();
+        lines.sort();
+        lines.concat()
+    }
+
+    /// Whether `key` failed to encode within the TTL at `now`.
+    pub(super) fn has(&self, key: &str, now: u64) -> bool {
+        self.entries.get(key).is_some_and(|ts| failure_fresh(*ts, now))
+    }
+
+    /// Record that `key` failed at `now`. Returns true only when it had no failure that still
+    /// counts: the engine restarts only then, so at most once per option per TTL.
+    pub(super) fn insert(&mut self, key: &str, now: u64) -> bool {
+        if self.has(key, now) {
+            return false;
+        }
+        self.entries.insert(key.to_string(), now);
+        true
+    }
+}
+
+/// Drop the options that failed to encode within the TTL, except x264 `veryfast`, the last
+/// resort, which is always kept (PDOOM-1940). Returns the kept chain and the dropped keys.
+pub(super) fn without_failed_encoders(
+    chain: Vec<EncoderOption>,
+    failed: &FailedEncoders,
+    now: u64,
+) -> (Vec<EncoderOption>, Vec<String>) {
+    let mut dropped = Vec::new();
+    let kept = chain
+        .into_iter()
+        .filter(|o| {
+            if *o != EncoderOption::X264VeryFast && failed.has(&o.key(), now) {
+                dropped.push(o.key());
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    (kept, dropped)
+}
+
+/// Whether a libobs log line says the recording's video encoder failed to encode: the
+/// encoder plugin's own line (QSV: `[qsv encoder: 'simple_video'] encode failed`) or libobs'
+/// line before it stops the output (`Error encoding with encoder 'simple_video'`).
+pub(super) fn is_encode_failure_line(msg: &str) -> bool {
+    msg.contains(VIDEO_ENCODER_NAME_QUOTED)
+        && (msg.contains("encode failed") || msg.contains("Error encoding with encoder"))
+}
+
+/// The running recording output's option, from its successful start until its stop.
+#[derive(Debug)]
+struct ActiveOutput {
+    option: EncoderOption,
+    /// libobs logs more than one line per failure; only the first one counts.
+    failure_noted: bool,
+}
+
+/// Pure core of the encode-failure hook: blame the running output's option, once per output.
+/// Returns that option and whether this is its first failure within the TTL.
+fn attribute_encode_failure(
+    active: &mut Option<ActiveOutput>,
+    failed: &mut FailedEncoders,
+    now: u64,
+) -> Option<(EncoderOption, bool)> {
+    let active = active.as_mut()?;
+    if active.failure_noted {
+        return None;
+    }
+    active.failure_noted = true;
+    let newly = failed.insert(&active.option.key(), now);
+    Some((active.option.clone(), newly))
+}
+
+/// A video encoder that failed to encode after its recording output started (PDOOM-1940).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeFailure {
+    /// The failed option's encoder id, e.g. `obs_qsv11_hevc`.
+    pub encoder_id: String,
+    /// True when this option had no failure within the TTL and its failure is now on disk,
+    /// read back: a restarted process will start with the next option. False when a restart
+    /// would pick the same option again (x264 failing a second time, or a failed save).
+    pub restart_helps: bool,
+}
+
+/// Encode-failure bookkeeping shared by the libobs log hook and the recording start/stop.
+#[derive(Debug)]
+struct EncodeWatch {
+    active: Option<ActiveOutput>,
+    /// Loaded from disk on first use.
+    failed: Option<FailedEncoders>,
+    /// The latest failure the engine has not handled yet.
+    pending: Option<EncodeFailure>,
+}
+
+static WATCH: Mutex<EncodeWatch> = Mutex::new(EncodeWatch {
+    active: None,
+    failed: None,
+    pending: None,
+});
+
+// Never held across a libobs call: the log hook takes it under the wrapper's logger mutex.
+fn watch() -> MutexGuard<'static, EncodeWatch> {
+    WATCH.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn failed_encoders_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("dev", "crowd-cast", "agent")
+        .map(|p| p.data_dir().join("failed_video_encoders"))
+}
+
+fn load_failed_encoders_at(path: &Path, now: u64) -> FailedEncoders {
+    match std::fs::read_to_string(path) {
+        Ok(body) => FailedEncoders::parse(&body, now),
+        Err(_) => FailedEncoders::default(),
+    }
+}
+
+fn store_failed_encoders_at(path: &Path, failed: &FailedEncoders) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, failed.serialize())
+}
+
+fn failed_or_load(failed: &mut Option<FailedEncoders>) -> &mut FailedEncoders {
+    failed.get_or_insert_with(|| {
+        failed_encoders_path()
+            .map(|p| load_failed_encoders_at(&p, super::dead_windows::unix_now_secs()))
+            .unwrap_or_default()
+    })
+}
+
+/// Save `failed` and read it back: Ok only when a restarted process would see `key`. A
+/// restart that forgot the failure would pick the same encoder again, so the engine restarts
+/// only on Ok.
+fn persist_failure(failed: &FailedEncoders, key: &str, now: u64) -> Result<(), String> {
+    let path = failed_encoders_path().ok_or("no data directory")?;
+    store_failed_encoders_at(&path, failed).map_err(|e| e.to_string())?;
+    if load_failed_encoders_at(&path, now).has(key, now) {
+        Ok(())
+    } else {
+        Err("not readable back".to_string())
+    }
+}
+
+/// Called by the libobs log hook on an `is_encode_failure_line` line. Runs on an OBS thread
+/// under the wrapper's logger mutex: no libobs calls, no panics, and at most one small file
+/// write per started output. Saving here, not in the engine, means the failure is on disk
+/// even when the engine is stuck in a hung stop and the stop watchdog restarts the process.
+pub(super) fn on_encode_failure_logged() {
+    let now = super::dead_windows::unix_now_secs();
+    let mut guard = watch();
+    let EncodeWatch {
+        active,
+        failed,
+        pending,
+    } = &mut *guard;
+    let failed = failed_or_load(failed);
+    let Some((option, newly)) = attribute_encode_failure(active, failed, now) else {
+        return;
+    };
+    let restart_helps = if newly {
+        match persist_failure(failed, &option.key(), now) {
+            Ok(()) => {
+                error!(
+                    "Video encoder {} failed to encode after the recording started; remembering it as broken for {} days",
+                    option.describe(),
+                    FAILED_ENCODER_TTL_DAYS
+                );
+                true
+            }
+            Err(e) => {
+                error!(
+                    "Video encoder {} failed to encode after the recording started; could not save that ({}), so it is skipped only until this process exits",
+                    option.describe(),
+                    e
+                );
+                false
+            }
+        }
+    } else {
+        error!(
+            "Video encoder {} failed to encode again; it was already remembered as broken",
+            option.describe()
+        );
+        false
+    };
+    *pending = Some(EncodeFailure {
+        encoder_id: option.encoder_id().to_string(),
+        restart_helps,
+    });
+}
+
+/// A recording output started with `option`: encode failures from now on are its encoder's.
+fn note_output_started(option: &EncoderOption) {
+    let mut w = watch();
+    w.active = Some(ActiveOutput {
+        option: option.clone(),
+        failure_noted: false,
+    });
+    // This output's option was picked with every saved failure already skipped, so an older
+    // failure no longer calls for a restart.
+    w.pending = None;
+}
+
+/// Held across a recording output's stop; on drop (also when the stop fails) encode failures
+/// are no longer that output's (PDOOM-1940).
+pub(super) struct StoppingOutput(());
+
+impl Drop for StoppingOutput {
+    fn drop(&mut self) {
+        watch().active = None;
+    }
+}
+
+pub(super) fn stopping_output() -> StoppingOutput {
+    StoppingOutput(())
+}
+
+/// The engine's side (PDOOM-1940): the latest encode failure it has not handled yet.
+pub fn take_encode_failure() -> Option<EncodeFailure> {
+    watch().pending.take()
+}
+
 fn hardware_codec(pref: VideoCodecPreference) -> HardwareCodec {
     match pref {
         VideoCodecPreference::HevcPreferred => HardwareCodec::HEVC,
@@ -341,6 +622,31 @@ pub(super) fn start_recording_output(
     let default_id = default_pick(&candidates, &available);
     let override_ = OVERRIDE.get().copied().unwrap_or(VideoEncoderOverride::Auto);
     let chain = build_chain(&default_id, &available, override_);
+    // Skip options that failed to encode recently, in this process or before a restart
+    // (PDOOM-1940). With no failure on record (every working machine) the chain is unchanged.
+    let (chain, broken) = {
+        let mut w = watch();
+        without_failed_encoders(
+            chain,
+            failed_or_load(&mut w.failed),
+            super::dead_windows::unix_now_secs(),
+        )
+    };
+    if !broken.is_empty() {
+        if chain == [EncoderOption::X264VeryFast] {
+            warn!(
+                "Every video encoder option but x264 failed to encode within the last {} days ({:?}); recording with x264 (software)",
+                FAILED_ENCODER_TTL_DAYS,
+                broken
+            );
+        } else {
+            info!(
+                "Skipping video encoder option(s) that failed to encode within the last {} days: {:?}",
+                FAILED_ENCODER_TTL_DAYS,
+                broken
+            );
+        }
+    }
     let (ordered, skipped) = {
         let st = state();
         (st.order(chain), st.bad_keys())
@@ -353,6 +659,7 @@ pub(super) fn start_recording_output(
     for option in ordered {
         match attempt(context, output_path, config, &option) {
             Ok(recording) => {
+                note_output_started(&option);
                 let failed_keys: Vec<String> = failures.iter().map(|(o, _)| o.key()).collect();
                 state().record_success(&failed_keys, &option.key());
                 let elapsed_ms = started.elapsed().as_millis();
@@ -598,6 +905,139 @@ mod tests {
         st.record_success(&[], "default:obs_qsv11_hevc");
         assert_eq!(st.order(chain.clone()), chain);
         assert!(st.bad_keys().is_empty());
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn failed_encoders_round_trip_through_a_file_and_expire_after_7_days() {
+        let mut f = FailedEncoders::default();
+        assert!(f.insert("default:obs_qsv11_hevc", NOW));
+        assert!(f.insert("qsv_lookahead_off:obs_qsv11_hevc", NOW + 60));
+
+        // A scratch file, never the agent's data dir.
+        let path = std::env::temp_dir().join(format!(
+            "crowd-cast-test-failed-video-encoders-{}",
+            std::process::id()
+        ));
+        store_failed_encoders_at(&path, &f).unwrap();
+        let back = load_failed_encoders_at(&path, NOW + 120);
+        assert_eq!(back, f);
+        assert!(back.has("default:obs_qsv11_hevc", NOW + FAILED_ENCODER_TTL_SECS));
+        assert!(!back.has("default:obs_qsv11_hevc", NOW + FAILED_ENCODER_TTL_SECS + 1));
+        // Past the TTL, expired lines are dropped at load.
+        let later = load_failed_encoders_at(&path, NOW + 61 + FAILED_ENCODER_TTL_SECS);
+        assert!(later.entries.is_empty());
+        std::fs::remove_file(&path).unwrap();
+        // A missing file reads as no failures.
+        assert_eq!(load_failed_encoders_at(&path, NOW), FailedEncoders::default());
+    }
+
+    #[test]
+    fn failed_encoders_parse_drops_malformed_expired_and_far_future_lines() {
+        let body = format!(
+            "default:obs_qsv11_hevc\t{}\ngarbage\n\t{}\nh264:obs_qsv11_v2\tnot-a-number\nold\t{}\nfuture\t{}\n",
+            NOW,
+            NOW,
+            NOW - FAILED_ENCODER_TTL_SECS - 1,
+            NOW + FAILED_ENCODER_TTL_SECS + 1
+        );
+        let f = FailedEncoders::parse(&body, NOW);
+        let mut expected = FailedEncoders::default();
+        expected.insert("default:obs_qsv11_hevc", NOW);
+        assert_eq!(f, expected);
+    }
+
+    #[test]
+    fn failed_options_are_skipped_but_x264_never_is() {
+        let avail = ids(&["obs_qsv11_hevc", "obs_qsv11_v2", "obs_x264"]);
+        let chain = build_chain("obs_qsv11_hevc", &avail, VideoEncoderOverride::Auto);
+
+        // Nothing on record: the chain is exactly today's.
+        let (kept, dropped) = without_failed_encoders(chain.clone(), &FailedEncoders::default(), NOW);
+        assert_eq!(kept, chain);
+        assert!(dropped.is_empty());
+
+        // The field case: QSV HEVC failed to encode, so the next start tries lookahead off.
+        let mut f = FailedEncoders::default();
+        f.insert("default:obs_qsv11_hevc", NOW);
+        let (kept, dropped) = without_failed_encoders(chain.clone(), &f, NOW);
+        assert_eq!(
+            keys(&kept),
+            ids(&["qsv_lookahead_off:obs_qsv11_hevc", "h264:obs_qsv11_v2", "x264_veryfast"])
+        );
+        assert_eq!(dropped, ids(&["default:obs_qsv11_hevc"]));
+
+        // Everything failed, x264 included: x264 is still kept as the last resort.
+        for k in keys(&chain) {
+            f.insert(&k, NOW);
+        }
+        let (kept, _) = without_failed_encoders(chain.clone(), &f, NOW);
+        assert_eq!(kept, vec![EncoderOption::X264VeryFast]);
+
+        // After 7 days the hardware encoder is tried again.
+        let (kept, dropped) =
+            without_failed_encoders(chain.clone(), &f, NOW + FAILED_ENCODER_TTL_SECS + 1);
+        assert_eq!(kept, chain);
+        assert!(dropped.is_empty());
+    }
+
+    #[test]
+    fn encode_failure_restarts_at_most_once_per_option() {
+        let hevc = EncoderOption::Default {
+            id: "obs_qsv11_hevc".to_string(),
+        };
+        let started = |option: &EncoderOption| {
+            Some(ActiveOutput {
+                option: option.clone(),
+                failure_noted: false,
+            })
+        };
+        let mut f = FailedEncoders::default();
+
+        // No running output (between a stop and the next start): nothing is blamed.
+        assert_eq!(attribute_encode_failure(&mut None, &mut f, NOW), None);
+        assert_eq!(f, FailedEncoders::default());
+
+        // First failure of an option: blamed and new, so the engine restarts.
+        let mut active = started(&hevc);
+        assert_eq!(
+            attribute_encode_failure(&mut active, &mut f, NOW),
+            Some((hevc.clone(), true))
+        );
+        // The second line libobs logs for the same failure is ignored.
+        assert_eq!(attribute_encode_failure(&mut active, &mut f, NOW), None);
+
+        // The same option failing again (another output, within 7 days): not new, no restart.
+        let mut active = started(&hevc);
+        assert_eq!(
+            attribute_encode_failure(&mut active, &mut f, NOW + 3600),
+            Some((hevc.clone(), false))
+        );
+
+        // A different option is new.
+        let x264 = EncoderOption::X264VeryFast;
+        let mut active = started(&x264);
+        assert_eq!(
+            attribute_encode_failure(&mut active, &mut f, NOW + 3600),
+            Some((x264, true))
+        );
+
+        // Once the 7 days are over, a failure counts as new again.
+        let mut active = started(&hevc);
+        assert_eq!(
+            attribute_encode_failure(&mut active, &mut f, NOW + FAILED_ENCODER_TTL_SECS + 1),
+            Some((hevc, true))
+        );
+    }
+
+    #[test]
+    fn encode_failure_lines_are_matched_for_the_video_encoder_only() {
+        assert!(is_encode_failure_line("[qsv encoder: 'simple_video'] encode failed"));
+        assert!(is_encode_failure_line("Error encoding with encoder 'simple_video'"));
+        assert!(!is_encode_failure_line("Error encoding with encoder 'simple_audio'"));
+        assert!(!is_encode_failure_line("[qsv encoder: 'simple_video'] settings:"));
+        assert!(!is_encode_failure_line("Output 'recording': stopping"));
     }
 
     #[test]

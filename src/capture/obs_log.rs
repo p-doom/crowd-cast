@@ -12,6 +12,9 @@
 //!   `LINES_PER_WINDOW` lines, so the encoder's settings dump and its errors are captured
 //!   even right after a noisy startup, without OBS's normal chatter.
 //!
+//! Lines saying the recording's video encoder failed to encode are also reported to
+//! `encoder_fallback`, forwarded or not (PDOOM-1940).
+//!
 //! Debug lines are never forwarded. `log` runs inside libobs' log callback, under the
 //! wrapper's global logger mutex, on whatever thread logged; it must stay cheap and must
 //! never panic (a panic would poison that mutex and abort in the next callback).
@@ -114,6 +117,10 @@ impl TracingObsLogger {
 
 impl ObsLogger for TracingObsLogger {
     fn log(&mut self, level: ObsLogLevel, msg: String) {
+        // Checked before the flood guard, so a failure is seen even when its line is not
+        // forwarded (PDOOM-1940).
+        let encode_failure = level != ObsLogLevel::Debug
+            && super::encoder_fallback::is_encode_failure_line(&msg);
         let in_window = WINDOW_DEPTH.load(Ordering::SeqCst) > 0;
         let forward = match level {
             ObsLogLevel::Debug => false,
@@ -148,6 +155,10 @@ impl ObsLogger for TracingObsLogger {
                 ObsLogLevel::Warning => warn!("[libobs] {}", msg),
                 _ => info!("[libobs] {}", msg),
             }
+        }
+        // After forwarding, so libobs' line comes first in our log.
+        if encode_failure {
+            super::encoder_fallback::on_encode_failure_logged();
         }
 
         // Unchanged from the wrapper's default logger (stdout, discarded by the release binary).
