@@ -4564,6 +4564,12 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                             }
                         }
                         EngineCommand::StopRecording => {
+                            // Windows: persist Stopped before stopping OBS. A stop that hangs
+                            // makes the watchdog restart the process before the write below runs,
+                            // and the restarted process read "recording" and started again, so
+                            // the participant's Stop did nothing (PDOOM-1971).
+                            #[cfg(target_os = "windows")]
+                            write_recording_state(PersistedRecordingState::Stopped);
                             self.stop_recording().await?;
                             write_recording_state(PersistedRecordingState::Stopped);
                             self.reset_segment_timer();
