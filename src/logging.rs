@@ -118,7 +118,12 @@ fn prune_old_logs(log_dir: &PathBuf, max_age: Duration) {
             continue;
         };
 
-        if !file_name.starts_with(LOG_FILE_BASENAME) {
+        // Windows also prunes the installer's Setup log copies (`install-<time>.log`, PDOOM-1973).
+        #[cfg(target_os = "windows")]
+        let pruned = file_name.starts_with(LOG_FILE_BASENAME) || file_name.starts_with("install-");
+        #[cfg(not(target_os = "windows"))]
+        let pruned = file_name.starts_with(LOG_FILE_BASENAME);
+        if !pruned {
             continue;
         }
 

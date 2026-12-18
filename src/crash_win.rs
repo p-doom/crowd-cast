@@ -161,7 +161,9 @@ unsafe fn module_for_address(address: usize) -> Option<String> {
 /// Spawn a background thread that owns a hidden top-level window so we receive
 /// `WM_QUERYENDSESSION`/`WM_ENDSESSION` (part 4). On session end we log a
 /// logoff/shutdown breadcrumb and clear the run marker, so an OS-driven session end
-/// stops looking like a native crash.
+/// stops looking like a native crash. The same window gets Restart Manager's close
+/// request (`ENDSESSION_CLOSEAPP`) when an installer replaces files we hold; when it is
+/// our installer, that shuts the agent down.
 pub fn watch_session_end() {
     if std::thread::Builder::new()
         .name("session-end-watch".into())
@@ -243,6 +245,28 @@ unsafe fn run_session_end_window() {
     }
 }
 
+/// How long the installer's marker counts as live. Setup deletes it when it ends; this only
+/// bounds a marker left behind by a Setup that was killed.
+const INSTALLER_MARKER_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Whether our installer is running: Setup writes `installer-running` into the agent's local
+/// data folder before it asks Restart Manager to close the agent, and deletes it when it ends
+/// (`installer/windows/crowd-cast.iss`, PrepareToInstall / DeinitializeSetup).
+fn own_installer_running() -> bool {
+    let Some(dirs) = directories::ProjectDirs::from("dev", "crowd-cast", "agent") else {
+        return false;
+    };
+    installer_marker_is_live(&dirs.data_local_dir().join("installer-running"))
+}
+
+fn installer_marker_is_live(marker: &std::path::Path) -> bool {
+    std::fs::metadata(marker)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < INSTALLER_MARKER_MAX_AGE)
+}
+
 unsafe extern "system" fn session_wndproc(
     hwnd: windows::Win32::Foundation::HWND,
     msg: u32,
@@ -251,13 +275,28 @@ unsafe extern "system" fn session_wndproc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        DefWindowProcW, ENDSESSION_CLOSEAPP, WM_ENDSESSION, WM_QUERYENDSESSION,
     };
 
     match msg {
         // Grant the session end (do not block logoff/shutdown).
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
+            // ENDSESSION_CLOSEAPP: not a logoff. Restart Manager is closing us so an installer can
+            // replace files we hold. For our own installer (an auto-update or a manual reinstall),
+            // shut down like a tray Quit; Restart Manager waits for the process to exit. Ignoring
+            // it left the agent running and the install aborted (PDOOM-1929, PDOOM-1973). Another
+            // installer (say, a GPU driver replacing a DLL OBS has loaded) gets the old behavior:
+            // we stay up, since nothing would relaunch us after it.
+            if wparam.0 != 0 && (lparam.0 as u32) & ENDSESSION_CLOSEAPP != 0 {
+                if own_installer_running() {
+                    info!("Restart Manager asked the agent to close for the crowd-cast installer; shutting down");
+                    crate::request_close_for_install();
+                    return LRESULT(0);
+                }
+                warn!("Restart Manager asked the agent to close for another installer; staying up");
+                return LRESULT(0);
+            }
             // wParam != 0 means the session is actually ending.
             if wparam.0 != 0 {
                 let sep = "=".repeat(80);
@@ -274,5 +313,47 @@ unsafe extern "system" fn session_wndproc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{installer_marker_is_live, INSTALLER_MARKER_MAX_AGE};
+
+    fn marker_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crowd-cast-installer-marker-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("installer-running")
+    }
+
+    #[test]
+    fn no_marker_means_another_installer() {
+        assert!(!installer_marker_is_live(&marker_path("missing")));
+    }
+
+    #[test]
+    fn fresh_marker_means_our_installer() {
+        let marker = marker_path("fresh");
+        std::fs::write(&marker, "2026-12-15 16:00:00").unwrap();
+        assert!(installer_marker_is_live(&marker));
+    }
+
+    #[test]
+    fn marker_left_by_a_killed_setup_expires() {
+        let marker = marker_path("stale");
+        std::fs::write(&marker, "2026-12-15 16:00:00").unwrap();
+        let old = std::time::SystemTime::now() - INSTALLER_MARKER_MAX_AGE - std::time::Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(!installer_marker_is_live(&marker));
     }
 }
