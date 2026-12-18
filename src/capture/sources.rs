@@ -1286,6 +1286,79 @@ pub(crate) fn plan_repoint(foreground: Option<isize>, bound: Option<isize>) -> O
     }
 }
 
+/// What follow-focus does on a tick once some windows are known uncapturable (PDOOM-1977, see
+/// `capture::refused_windows`).
+#[cfg(target_os = "windows")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FocusRepoint {
+    /// Leave the binding where it is.
+    Keep,
+    /// Re-point to this window (the `plan_repoint` contract).
+    To(isize),
+    /// The bound window is uncapturable and focus offers no capturable alternative: move to a
+    /// fallback window of the app (see `pick_uncapturable_fallback`).
+    FallBack,
+}
+
+/// `plan_repoint`, never onto a window `is_uncapturable` reports (PDOOM-1977, e.g. WGC refused it):
+/// focusing one keeps the current binding, so the app's main window stays recorded instead of
+/// a never-delivering dialog. When the bound window itself is uncapturable, a capturable
+/// focused window wins, otherwise the caller falls back. With nothing uncapturable this is
+/// exactly `plan_repoint`. Pure, like `plan_repoint`.
+#[cfg(target_os = "windows")]
+pub(crate) fn plan_repoint_avoiding_uncapturable(
+    foreground: Option<isize>,
+    bound: Option<isize>,
+    is_uncapturable: impl Fn(isize) -> bool,
+) -> FocusRepoint {
+    if let Some(target) = plan_repoint(foreground, bound) {
+        if !is_uncapturable(target) {
+            return FocusRepoint::To(target);
+        }
+    }
+    if bound.is_some_and(&is_uncapturable) {
+        FocusRepoint::FallBack
+    } else {
+        FocusRepoint::Keep
+    }
+}
+
+/// How far up an uncapturable window's owner chain the fallback looks.
+#[cfg(target_os = "windows")]
+pub(crate) const FALLBACK_OWNER_DEPTH: usize = 8;
+
+/// Where to move a source bound to a window judged uncapturable (PDOOM-1977), over a strict
+/// `enumerate_capture_windows()` snapshot: the nearest window in `owners` (the refused window's
+/// owner chain, nearest first) that is a capturable window of the app, otherwise the app's
+/// other windows, unowned main windows first (ties keep enumeration order). Uncapturable
+/// windows are never picked. `None` when the app has no other capturable window: the binding
+/// stays and the dead-source ladder pauses instead of restarting. Pure.
+#[cfg(target_os = "windows")]
+pub(crate) fn pick_uncapturable_fallback(
+    candidates: &[(isize, String, String)],
+    bundle_id: &str,
+    owners: &[isize],
+    is_owned: impl Fn(isize) -> bool,
+    is_uncapturable: impl Fn(isize) -> bool,
+) -> Option<(isize, String)> {
+    let usable =
+        |hwnd: isize, stem: &str| stem.eq_ignore_ascii_case(bundle_id) && !is_uncapturable(hwnd);
+    owners
+        .iter()
+        .find_map(|owner| {
+            candidates
+                .iter()
+                .find(|(hwnd, _, stem)| hwnd == owner && usable(*hwnd, stem))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .filter(|(hwnd, _, stem)| usable(*hwnd, stem))
+                .min_by_key(|(hwnd, _, _)| is_owned(*hwnd))
+        })
+        .map(|(hwnd, obs_id, _)| (*hwnd, obs_id.clone()))
+}
+
 /// How many poll ticks to skip before re-attempting enumeration for a foreground window that
 /// the last enumeration did not surface. At the ~100ms poll cadence this caps the retry rate at
 /// roughly once per second instead of every tick.
@@ -1455,8 +1528,9 @@ pub fn get_main_display_resolution() -> Result<(u32, u32)> {
 #[cfg(all(test, target_os = "windows"))]
 mod follow_focus_tests {
     use super::{
-        pick_creation_window, plan_repoint, resolve_watchdog_target, select_window_by_handle,
-        should_skip_unresolvable, UNRESOLVABLE_RETRY_TICKS,
+        pick_creation_window, pick_uncapturable_fallback, plan_repoint,
+        plan_repoint_avoiding_uncapturable, resolve_watchdog_target, select_window_by_handle,
+        should_skip_unresolvable, FocusRepoint, UNRESOLVABLE_RETRY_TICKS,
     };
 
     // --- plan_repoint: the HWND-keyed dedup / trigger gate ----------------
@@ -1684,6 +1758,144 @@ mod follow_focus_tests {
         assert_eq!(pick, Some((0x2, "first:Cls:app.exe".to_string())));
         assert_eq!(
             pick_creation_window(&windows, "missing", None, |_| false, |_| false),
+            None
+        );
+    }
+
+    // --- PDOOM-1977: follow-focus never onto a window WGC refused ------------
+
+    const NX_MAIN: isize = 0x10_0000;
+    const NX_DIALOG: isize = 0x20_0000;
+    const NX_OTHER: isize = 0x30_0000;
+
+    fn refused_dialog(h: isize) -> bool {
+        h == NX_DIALOG
+    }
+
+    #[test]
+    fn nothing_uncapturable_is_exactly_plan_repoint() {
+        for (fg, bound) in [
+            (None, Some(NX_MAIN)),
+            (Some(NX_MAIN), Some(NX_MAIN)),
+            (Some(NX_DIALOG), Some(NX_MAIN)),
+            (Some(NX_DIALOG), None),
+        ] {
+            let expected = match plan_repoint(fg, bound) {
+                Some(h) => FocusRepoint::To(h),
+                None => FocusRepoint::Keep,
+            };
+            assert_eq!(
+                plan_repoint_avoiding_uncapturable(fg, bound, |_| false),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn focusing_a_refused_dialog_keeps_the_main_window_bound() {
+        assert_eq!(
+            plan_repoint_avoiding_uncapturable(Some(NX_DIALOG), Some(NX_MAIN), refused_dialog),
+            FocusRepoint::Keep
+        );
+    }
+
+    #[test]
+    fn bound_to_a_refused_dialog_falls_back_unless_focus_offers_a_capturable_window() {
+        // Still focused on the refused dialog (or nothing qualifying focused): fall back.
+        assert_eq!(
+            plan_repoint_avoiding_uncapturable(Some(NX_DIALOG), Some(NX_DIALOG), refused_dialog),
+            FocusRepoint::FallBack
+        );
+        assert_eq!(
+            plan_repoint_avoiding_uncapturable(None, Some(NX_DIALOG), refused_dialog),
+            FocusRepoint::FallBack
+        );
+        // Focus moved to a capturable window: follow it, as always.
+        assert_eq!(
+            plan_repoint_avoiding_uncapturable(Some(NX_OTHER), Some(NX_DIALOG), refused_dialog),
+            FocusRepoint::To(NX_OTHER)
+        );
+    }
+
+    fn nx_windows() -> Vec<(isize, String, String)> {
+        vec![
+            app_candidate(0x1111, "Claude:Chrome_WidgetWin_1:claude.exe", "claude"),
+            app_candidate(
+                NX_DIALOG,
+                "Edge Blend:NX_SURFACE_WND_DIALOG:ugraf.exe",
+                "ugraf",
+            ),
+            app_candidate(NX_OTHER, "Info:NX_SURFACE_WND_DIALOG:ugraf.exe", "ugraf"),
+            app_candidate(
+                NX_MAIN,
+                "NX - Modeling:Afx#3A0000000180000000:ugraf.exe",
+                "ugraf",
+            ),
+        ]
+    }
+
+    #[test]
+    fn fallback_prefers_the_refused_windows_owner() {
+        let pick = pick_uncapturable_fallback(
+            &nx_windows(),
+            "UGRAF",
+            &[NX_MAIN],
+            |h| h != NX_MAIN,
+            refused_dialog,
+        );
+        assert_eq!(
+            pick,
+            Some((
+                NX_MAIN,
+                "NX - Modeling:Afx#3A0000000180000000:ugraf.exe".to_string()
+            ))
+        );
+        // The nearest capturable owner wins over the main window further up the chain.
+        let pick = pick_uncapturable_fallback(
+            &nx_windows(),
+            "ugraf",
+            &[NX_OTHER, NX_MAIN],
+            |h| h != NX_MAIN,
+            refused_dialog,
+        );
+        assert_eq!(pick.map(|(h, _)| h), Some(NX_OTHER));
+    }
+
+    #[test]
+    fn fallback_without_a_capturable_owner_takes_an_unowned_main_window() {
+        // Hidden owner (not in the strict enumeration): the app's main window, not the earlier
+        // owned dialog, and never the refused window itself.
+        let pick = pick_uncapturable_fallback(
+            &nx_windows(),
+            "ugraf",
+            &[0x9999],
+            |h| h != NX_MAIN,
+            refused_dialog,
+        );
+        assert_eq!(pick.map(|(h, _)| h), Some(NX_MAIN));
+        // An uncapturable owner is skipped too.
+        let pick = pick_uncapturable_fallback(
+            &nx_windows(),
+            "ugraf",
+            &[NX_MAIN],
+            |h| h != NX_MAIN,
+            |h| h == NX_DIALOG || h == NX_MAIN,
+        );
+        assert_eq!(pick.map(|(h, _)| h), Some(NX_OTHER));
+    }
+
+    #[test]
+    fn fallback_is_none_when_the_app_has_no_other_capturable_window() {
+        let only_dialog = vec![
+            app_candidate(0x1111, "Claude:Chrome_WidgetWin_1:claude.exe", "claude"),
+            app_candidate(
+                NX_DIALOG,
+                "Edge Blend:NX_SURFACE_WND_DIALOG:ugraf.exe",
+                "ugraf",
+            ),
+        ];
+        assert_eq!(
+            pick_uncapturable_fallback(&only_dialog, "ugraf", &[0x1111], |_| true, refused_dialog),
             None
         );
     }
