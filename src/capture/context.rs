@@ -1537,6 +1537,10 @@ impl CaptureContext {
         info!("Stopping recording...");
 
         let mut recording = recording;
+        // Windows: once this stop returns (or fails), an encode failure is no longer this
+        // output's encoder's (PDOOM-1940).
+        #[cfg(target_os = "windows")]
+        let _stopping = super::encoder_fallback::stopping_output();
         let output_path = recording.stop().context("Failed to stop recording")?;
 
         info!("Recording stopped: {:?}", output_path);

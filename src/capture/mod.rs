@@ -78,7 +78,7 @@ pub fn is_single_active_capable() -> bool {
 pub use apps::{list_capturable_apps, list_running_apps};
 pub use context::{CaptureContext, RecordingSession};
 #[cfg(target_os = "windows")]
-pub use encoder_fallback::set_video_encoder_override;
+pub use encoder_fallback::{set_video_encoder_override, take_encode_failure, FAILED_ENCODER_TTL_DAYS};
 pub use frontmost::{get_frontmost_app, AppInfo};
 pub use recording::{
     calculate_output_dimensions, RecordingConfig, RecordingOutput, RecordingOutputBuilder,
