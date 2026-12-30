@@ -8,4 +8,7 @@
 
 mod oauth;
 
-pub use oauth::AuthManager;
+pub use oauth::{
+    mark_auth_changed, sign_in, sign_in_in_progress, take_auth_changed, AuthManager,
+    SignInSuperseded,
+};

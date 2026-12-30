@@ -863,6 +863,13 @@ fn recent_restart_timestamps(body: &str, now: u64, drop_future: bool) -> Vec<u64
 /// at all is worse). Never panics.
 #[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
 fn restart_allowed_with_backoff() -> bool {
+    // A restart now would kill the listener waiting for Google's redirect (PDOOM-2050). Every
+    // caller retries, and a sign-in ends by itself after a few minutes. Not logged: some callers
+    // ask every second.
+    if crate::auth::sign_in_in_progress() {
+        return false;
+    }
+
     let Some(path) = restart_history_path() else {
         return true; // fail open
     };
@@ -2971,6 +2978,20 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         target_app: target_app.clone(),
                         scheduled_at: Instant::now() + NEEDS_SCENE_PROBE_MIN_GAP,
                     });
+                    self.pause_for_dead_capture(app);
+                    self.update_capture_enabled(should_capture, target_app.as_deref());
+                    return;
+                }
+                // Signing in opens the browser. If that is a tracked app without a scene,
+                // restarting now would kill the sign-in (PDOOM-2050), so wait until it is over.
+                // Windows waits in the backoff check above.
+                #[cfg(not(target_os = "windows"))]
+                if crate::auth::sign_in_in_progress() {
+                    self.pending_app_switch = Some(PendingAppSwitch {
+                        target_app: target_app.clone(),
+                        scheduled_at: Instant::now() + Duration::from_secs(1),
+                    });
+                    #[cfg(all(target_os = "macos", not(no_tray)))]
                     self.pause_for_dead_capture(app);
                     self.update_capture_enabled(should_capture, target_app.as_deref());
                     return;

@@ -947,22 +947,14 @@ fn prompt_post_setup_signin(
 
     info!("Post-setup prompt accepted: starting Google sign-in flow...");
     // Same pattern as the tray's sign-in handler (ui/tray.rs handle_sign_in): run the
-    // OAuth flow (browser + blocking localhost callback) on a background thread so an
+    // OAuth flow (browser + localhost callback) on a background thread so an
     // abandoned login can never stall engine or tray startup.
-    let auth = auth.clone();
+    let auth_manager = auth.clone();
     let rt = runtime.clone();
     std::thread::spawn(move || {
-        let result = rt.block_on(async {
-            let mut mgr = auth.lock().await;
-            mgr.login().await
-        });
-        match result {
-            Ok(state) => {
-                info!("Post-setup sign-in successful: {}", state.email);
-                // Tell the tray loop to refresh its account display (the tray may
-                // already be running by the time the user finishes in the browser).
-                ui::notify_sign_in_completed();
-            }
+        // The tray notices the new state by itself (auth::take_auth_changed).
+        match rt.block_on(auth::sign_in(&auth_manager)) {
+            Ok(state) => info!("Post-setup sign-in successful: {}", state.email),
             Err(e) => {
                 error!(
                     "Post-setup sign-in failed: {} (you can sign in later from the tray menu)",
