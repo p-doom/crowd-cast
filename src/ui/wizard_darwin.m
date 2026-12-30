@@ -1540,16 +1540,15 @@ void wizard_open_notifications_settings(void) {
 }
 
 // ============================================================================
-// Post-Setup Sign-In Prompt
+// Two-button question (sign-in dialogs)
 // ============================================================================
 
-int show_post_setup_signin_prompt(void) {
-    // Called from Rust on the main thread before the tray run loop starts;
-    // runModal spins its own modal run loop, so no dispatch is needed. Guard
-    // anyway: NSAlert off the main thread is invalid, so misuse quietly counts
-    // as "skip" instead of crashing.
+int show_question_alert(const char *title, const char *text, const char *primary,
+                        const char *secondary) {
+    // runModal spins its own modal run loop, so no dispatch is needed. Guard anyway: NSAlert
+    // off the main thread is invalid, so misuse counts as "no" instead of crashing.
     if (![NSThread isMainThread]) {
-        NSLog(@"[CrowdCast] show_post_setup_signin_prompt called off the main thread; skipping");
+        NSLog(@"[CrowdCast] show_question_alert called off the main thread; skipping");
         return 0;
     }
 
@@ -1557,14 +1556,11 @@ int show_post_setup_signin_prompt(void) {
     [NSApp activateIgnoringOtherApps:YES];
 
     NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Sign in to CrowdCast";
-    alert.informativeText =
-        @"Sign in with your Google account so your contributions are credited "
-         "to you. Or continue anonymously: your recordings stay linked to a "
-         "random ID only. You can sign in later from the menu-bar icon.";
+    alert.messageText = [NSString stringWithUTF8String:title];
+    alert.informativeText = [NSString stringWithUTF8String:text];
     alert.alertStyle = NSAlertStyleInformational;
-    [alert addButtonWithTitle:@"Sign In"];  // first button = default (Return key)
-    [alert addButtonWithTitle:@"Continue Anonymously"];
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:primary]];  // default (Return key)
+    [alert addButtonWithTitle:[NSString stringWithUTF8String:secondary]];
 
     // Float above other windows -- the agent has no regular windows of its own.
     alert.window.level = NSFloatingWindowLevel;

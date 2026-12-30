@@ -171,7 +171,8 @@ use sync::{create_engine_channels, EngineCommand, SyncEngine};
 /// One-shot marker the post-wizard re-exec sets on its replacement process (see the
 /// wizard-completion branch in `main`). The replacement run reads and immediately
 /// removes it, so children and later relaunches never inherit it — this is what makes
-/// the post-setup sign-in prompt fire exactly once.
+/// the post-setup sign-in prompt fire once (a new install asks again on
+/// every launch until its first sign-in, see `sign_in_required`).
 const POST_SETUP_ENV: &str = "CROWD_CAST_POST_SETUP";
 
 /// Main entry point, runs tray on main thread (required for macOS)
@@ -490,6 +491,7 @@ fn main() -> Result<()> {
             );
         }
         info!("Running setup wizard...");
+        let first_setup = needs_setup(&config);
         let result = run_wizard_gui(&mut config)?;
 
         if !result.completed {
@@ -498,6 +500,13 @@ fn main() -> Result<()> {
         }
 
         info!("Setup completed successfully");
+
+        let signed_in = new_auth_manager().map(|mgr| mgr.is_authenticated());
+        if sign_in_required_after_setup(first_setup, signed_in) {
+            info!("New install: recording starts after the first Google sign-in");
+            config.capture.sign_in_required = true;
+            config.save()?;
+        }
 
         // Re-exec the process to get a clean state for OBS initialization.
         // The wizard's GUI pollutes process state (graphics contexts, NSApplication, etc.)
@@ -699,14 +708,24 @@ fn main() -> Result<()> {
     let (cmd_tx, cmd_rx, status_tx, _status_rx) = create_engine_channels();
 
     // Initialize optional Google OAuth auth manager
-    let auth_manager = option_env!("CROWD_CAST_GOOGLE_CLIENT_ID").map(|client_id| {
-        let client_secret = option_env!("CROWD_CAST_GOOGLE_CLIENT_SECRET").unwrap_or("");
-        let mgr = auth::AuthManager::new(client_id, client_secret);
+    let auth_manager = new_auth_manager().map(|mgr| {
         if mgr.is_authenticated() {
             info!("Authenticated as {}", mgr.email().unwrap_or("unknown"));
         }
         std::sync::Arc::new(tokio::sync::Mutex::new(mgr))
     });
+
+    // A new install records only after its first sign-in. A build without Google sign-in could
+    // never get there, so it ignores the flag.
+    let signed_in = match &auth_manager {
+        Some(auth) => runtime.block_on(auth.lock()).is_authenticated(),
+        None => true,
+    };
+    if config.capture.sign_in_required && signed_in {
+        if let Err(e) = config.clear_sign_in_required() {
+            warn!("Failed to save that the first sign-in is done: {:#}", e);
+        }
+    }
 
     // Create sync engine
     let engine = SyncEngine::new(
@@ -732,10 +751,10 @@ fn main() -> Result<()> {
         });
     });
 
-    // One-time post-setup sign-in prompt, before the tray starts. The dialog blocks
-    // only this (main) thread; the engine just spawned keeps recording behind it.
-    if post_setup_run {
-        prompt_post_setup_signin(&auth_manager, &runtime);
+    // Sign-in prompt, before the tray starts: once after setup, and on every launch while a new
+    // install still waits for its first sign-in. The dialog blocks only this (main) thread.
+    if post_setup_run || config.capture.sign_in_required {
+        prompt_signin(&auth_manager, &runtime, config.capture.sign_in_required);
         // The prompt has had its one run; drop the carried marker so it never repeats.
         #[cfg(target_os = "windows")]
         post_setup_marker::clear();
@@ -915,99 +934,65 @@ fn reconcile_start_on_login(config: &mut Config) {
     }
 }
 
-/// One-time Google sign-in prompt shown on the run right after a completed setup
-/// wizard (see `POST_SETUP_ENV`).
+/// The auth manager with the saved login, or None in a build without a Google client ID.
+fn new_auth_manager() -> Option<auth::AuthManager> {
+    let client_id = option_env!("CROWD_CAST_GOOGLE_CLIENT_ID")?;
+    let client_secret = option_env!("CROWD_CAST_GOOGLE_CLIENT_SECRET").unwrap_or("");
+    Some(auth::AuthManager::new(client_id, client_secret))
+}
+
+/// Whether recording must wait for a sign-in after setup. Only for a first-time setup: the
+/// server refuses recordings from signed-out recorders, so a new participant would record for
+/// nothing. `signed_in` is None in a build without Google sign-in. Not on Linux, which has no
+/// sign-in dialog yet.
+fn sign_in_required_after_setup(first_setup: bool, signed_in: Option<bool>) -> bool {
+    cfg!(any(target_os = "macos", target_os = "windows")) && first_setup && signed_in == Some(false)
+}
+
+/// Ask the user to sign in with Google.
 ///
-/// The wizard itself never mentions login, so without this the only sign-in
-/// affordance is the tray menu item and participants record indefinitely under an
-/// anonymous ID. Always skippable — a hard gate would strand users whose OAuth flow
-/// fails and dead-end builds compiled without a Google client ID (where
-/// `auth_manager` is `None` and no prompt appears at all) — and it never repeats:
-/// the tray item remains the ongoing affordance.
-fn prompt_post_setup_signin(
+/// "Later" is always possible, so nobody is stuck in a dialog when their sign-in fails. If
+/// `required`, nothing records until they sign in; the tray says so.
+fn prompt_signin(
     auth_manager: &Option<Arc<tokio::sync::Mutex<auth::AuthManager>>>,
     runtime: &Arc<tokio::runtime::Runtime>,
+    required: bool,
 ) {
     let Some(auth) = auth_manager else {
-        info!("Post-setup sign-in prompt skipped: Google OAuth not configured in this build");
+        info!("Sign-in prompt skipped: Google OAuth not configured in this build");
         return;
     };
 
-    let already_signed_in = runtime.block_on(async { auth.lock().await.is_authenticated() });
-    if already_signed_in {
+    if runtime.block_on(auth.lock()).is_authenticated() {
         return;
     }
 
-    if !show_post_setup_signin_dialog() {
-        // On Linux no dialog is shown and the platform fn logs its own pointer.
-        #[cfg(not(target_os = "linux"))]
-        info!("User chose to continue anonymously; sign-in available anytime from the tray menu");
-        return;
-    }
-
-    info!("Post-setup prompt accepted: starting Google sign-in flow...");
-    // Same pattern as the tray's sign-in handler (ui/tray.rs handle_sign_in): run the
-    // OAuth flow (browser + localhost callback) on a background thread so an
-    // abandoned login can never stall engine or tray startup.
-    let auth_manager = auth.clone();
-    let rt = runtime.clone();
-    std::thread::spawn(move || {
-        // The tray notices the new state by itself (auth::take_auth_changed).
-        match rt.block_on(auth::sign_in(&auth_manager)) {
-            Ok(state) => info!("Post-setup sign-in successful: {}", state.email),
-            Err(e) => {
-                error!(
-                    "Post-setup sign-in failed: {} (you can sign in later from the tray menu)",
-                    e
-                );
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let text = format!(
+            "Use the Google account linked to your participation. Your recordings only upload \
+             while you are signed in.\n\n{}",
+            if required {
+                "crowd-cast starts recording once you are signed in."
+            } else {
+                "You can also sign in later from the crowd-cast icon."
             }
+        );
+        if ui::dialogs::ask("Sign in to crowd-cast", &text, "Sign In", "Later") {
+            ui::start_sign_in(auth.clone(), runtime.clone());
+        } else {
+            info!("User chose to sign in later (required: {})", required);
         }
-    });
-}
-
-/// Show the post-setup sign-in dialog. Returns true if the user chose to sign in.
-/// Blocking modal NSAlert (see wizard_darwin.m); must run on the main thread, which
-/// is where `main` calls it (pre-tray).
-#[cfg(target_os = "macos")]
-fn show_post_setup_signin_dialog() -> bool {
-    extern "C" {
-        fn show_post_setup_signin_prompt() -> std::os::raw::c_int;
     }
-    unsafe { show_post_setup_signin_prompt() == 1 }
-}
 
-/// Show the post-setup sign-in dialog. Returns true if the user chose to sign in.
-/// Plain ownerless MessageBoxW. Native message boxes have fixed Yes/No button labels,
-/// so the sign-in-vs-anonymous meaning is carried by the message text (macOS gets real
-/// "Sign In" / "Continue Anonymously" buttons).
-///
-/// MB_TOPMOST | MB_SETFOREGROUND: the box opens before the tray exists and, after a
-/// fresh install, in a process relaunched by the hidden OBS bootstrap updater, so a
-/// plain box can land behind the browser or installer and look like it never appeared
-/// (#189). Otherwise the same call nwg::message made (MB_YESNO | MB_ICONQUESTION).
-#[cfg(target_os = "windows")]
-fn show_post_setup_signin_dialog() -> bool {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
-    };
-    let title = HSTRING::from("Sign in to CrowdCast");
-    let content = HSTRING::from(
-        "Sign in with your Google account so your contributions are credited to you?\n\n\
-         Yes: sign in now.\n\
-         No: continue anonymously (recordings stay linked to a random ID only; \
-         you can sign in any time from the tray icon).",
-    );
-    let choice = unsafe {
-        MessageBoxW(
-            HWND::default(),
-            &content,
-            &title,
-            MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    choice == IDYES
+    // The agent process must never initialize GTK (it owns libobs, whose Wayland path runs a
+    // GLib loop -- the same reason the wizard and Settings run in child processes), so Linux
+    // only logs a pointer.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = required;
+        info!("Setup complete. Sign in with Google from the tray menu, or nothing uploads");
+    }
 }
 
 /// File twin of `POST_SETUP_ENV`, Windows only. The first run after the setup wizard
@@ -1103,20 +1088,6 @@ mod post_setup_marker {
     }
 }
 
-/// Linux: no native dialog. GTK must never be initialized inside this libobs-owning
-/// process (libobs's Wayland path runs a GLib loop on the default main context — see
-/// the `--settings-panel-out` comment above), so a dialog would need the
-/// clean-subprocess dance, which is disproportionate for a one-time prompt. Log the
-/// pointer instead; the tray's "Sign in with Google" item is the affordance.
-#[cfg(target_os = "linux")]
-fn show_post_setup_signin_dialog() -> bool {
-    info!(
-        "Setup complete: recording anonymously. Sign in with Google from the tray menu \
-         to have your contributions credited to you"
-    );
-    false
-}
-
 fn print_help() {
     println!("crowd-cast Agent - Paired screencast and input capture");
     println!();
@@ -1149,4 +1120,19 @@ fn print_help() {
     );
     println!();
     println!("For more information, visit: https://github.com/p-doom/crowd-cast");
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
+mod sign_in_required_tests {
+    use super::sign_in_required_after_setup;
+
+    #[test]
+    fn only_a_signed_out_new_install_waits_for_the_sign_in() {
+        assert!(sign_in_required_after_setup(true, Some(false)));
+        // Setup again after signing in once, or an install from before this rule.
+        assert!(!sign_in_required_after_setup(true, Some(true)));
+        assert!(!sign_in_required_after_setup(false, Some(false)));
+        // A build without Google sign-in must still record.
+        assert!(!sign_in_required_after_setup(true, None));
+    }
 }

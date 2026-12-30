@@ -26,6 +26,25 @@ use crate::sync::{EngineCommand, EngineStatus};
 /// Read by `main.rs` after the tray loop exits to decide the process exit code.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Why the last sign-in failed, for the tray loop to show (dialogs need the main thread).
+static SIGN_IN_FAILURE: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+
+/// Sign in on a background thread, so the browser round trip never blocks the caller. The tray
+/// loop picks up the result: `auth::take_auth_changed` on success, `SIGN_IN_FAILURE` otherwise.
+pub fn start_sign_in(
+    auth: std::sync::Arc<tokio::sync::Mutex<crate::auth::AuthManager>>,
+    runtime: std::sync::Arc<tokio::runtime::Runtime>,
+) {
+    std::thread::spawn(move || match runtime.block_on(crate::auth::sign_in(&auth)) {
+        Ok(state) => info!("Sign-in successful: {}", state.email),
+        Err(e) if e.is::<crate::auth::SignInSuperseded>() => info!("Sign-in stopped: {}", e),
+        Err(e) => {
+            error!("Sign-in failed: {:#}", e);
+            *SIGN_IN_FAILURE.lock().unwrap() = Some(e);
+        }
+    });
+}
+
 /// Check if the user explicitly quit via the tray menu.
 pub fn was_quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
@@ -280,6 +299,12 @@ impl TrayApp {
                 false,
                 true,
             ),
+            Some(EngineStatus::SignInRequired) => (
+                "Status: Sign in to start recording".to_string(),
+                TrayIconState::Blocked,
+                false,
+                false,
+            ),
             Some(EngineStatus::WaitingForOBS) => (
                 "Status: Waiting for OBS...".to_string(),
                 TrayIconState::Blocked,
@@ -437,6 +462,16 @@ impl TrayApp {
             if crate::auth::take_auth_changed() {
                 self.update_auth_display();
                 self.refresh_display();
+                if self.auth_display.signed_in {
+                    if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedIn) {
+                        error!("Failed to tell the engine about the sign-in: {}", e);
+                    }
+                }
+            }
+
+            let failure = SIGN_IN_FAILURE.lock().unwrap().take();
+            if let Some(failure) = failure {
+                self.show_sign_in_failure(failure);
             }
 
             // Periodic background update check (bypasses Sparkle's scheduler
@@ -538,6 +573,7 @@ impl TrayApp {
                 EngineStatus::Paused => "Paused".to_string(),
                 EngineStatus::RecordingBlocked => "RecordingBlocked".to_string(),
                 EngineStatus::WaitingForOBS => "WaitingForOBS".to_string(),
+                EngineStatus::SignInRequired => "SignInRequired".to_string(),
                 EngineStatus::Uploading { chunk_id } => format!("Uploading {}", chunk_id),
                 EngineStatus::Error(msg) => format!("Error: {}", msg),
             }
@@ -567,14 +603,34 @@ impl TrayApp {
             return;
         }
 
-        info!("Starting Google sign-in flow...");
-        std::thread::spawn(move || match rt.block_on(crate::auth::sign_in(&auth)) {
-            Ok(state) => info!("Sign-in successful: {}", state.email),
-            Err(e) if e.is::<crate::auth::SignInSuperseded>() => {
-                info!("Sign-in stopped: {}", e)
+        start_sign_in(auth, rt);
+    }
+
+    /// Tell the user a sign-in failed and offer another try.
+    fn show_sign_in_failure(&self, failure: anyhow::Error) {
+        // Someone who closed the browser tab knows. Interrupting them minutes later is only
+        // worth it while nothing records without the sign-in.
+        let waiting = matches!(self.last_status, Some(EngineStatus::SignInRequired));
+        if failure.is::<crate::auth::SignInTimedOut>() && !waiting {
+            return;
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let text = format!(
+                "{}.\n\n{}",
+                failure,
+                if waiting {
+                    "crowd-cast starts recording once you are signed in."
+                } else {
+                    "Recordings only upload while you are signed in."
+                }
+            );
+            if super::dialogs::ask("Google sign-in did not work", &text, "Try Again", "Later") {
+                if let (Some(auth), Some(rt)) = (self.auth.clone(), self.auth_runtime.clone()) {
+                    start_sign_in(auth, rt);
+                }
             }
-            Err(e) => error!("Sign-in failed: {:#}", e),
-        });
+        }
     }
 
     fn show_settings_panel(&self) {
@@ -708,6 +764,9 @@ mod tests {
         assert!(!status_blocks_immediate_update(&EngineStatus::Idle));
         assert!(!status_blocks_immediate_update(
             &EngineStatus::WaitingForOBS
+        ));
+        assert!(!status_blocks_immediate_update(
+            &EngineStatus::SignInRequired
         ));
         assert!(!status_blocks_immediate_update(&EngineStatus::Error(
             "boom".into()

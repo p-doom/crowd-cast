@@ -7,6 +7,8 @@ mod aumid_windows;
 /// by `bin/cc-sign-manifest`). Linux-only; the signer binary compiles it standalone.
 #[cfg(target_os = "linux")]
 pub(crate) mod appcast_sig;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod dialogs;
 pub mod notifications;
 #[cfg(target_os = "linux")]
 pub mod notify_linux;

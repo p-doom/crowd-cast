@@ -1647,6 +1647,7 @@ enum StatusKind {
     Capturing,
     RecordingBlocked,
     WaitingForOBS,
+    SignInRequired,
     Uploading,
     Error,
 }
@@ -1659,6 +1660,7 @@ impl StatusKind {
             EngineStatus::Paused => Self::Idle,
             EngineStatus::RecordingBlocked => Self::RecordingBlocked,
             EngineStatus::WaitingForOBS => Self::WaitingForOBS,
+            EngineStatus::SignInRequired => Self::SignInRequired,
             EngineStatus::Uploading { .. } => Self::Uploading,
             EngineStatus::Error(_) => Self::Error,
         }
@@ -1861,6 +1863,8 @@ pub struct SyncEngine {
     /// window-less must not un-pause into black video. Not cfg-gated: Linux simply never sets
     /// it (its dead-source handling stops recording via `capture_lost` instead).
     capture_dead_paused: bool,
+    /// A new install that has not signed in yet: `start_recording` does nothing but say so.
+    waiting_for_first_sign_in: bool,
     /// Idle timeout duration (cached from config, Duration::ZERO means disabled)
     idle_timeout: Duration,
     /// Whether to pause uploads during idle
@@ -2037,6 +2041,7 @@ impl SyncEngine {
 
         let (upload_tx, upload_rx) = mpsc::unbounded_channel();
         let uploader = Uploader::new(&config, auth);
+        let waiting_for_first_sign_in = config.capture.sign_in_required;
         let segment_duration_secs = config.recording.segment_duration_secs;
         let delete_after_upload = config.upload.delete_after_upload;
 
@@ -2132,6 +2137,7 @@ unintended app video."
             #[cfg(target_os = "windows")]
             last_lock_check: Instant::now(),
             capture_dead_paused: false,
+            waiting_for_first_sign_in,
             idle_timeout,
             pause_uploads_on_idle,
             last_status_kind: None,
@@ -4532,15 +4538,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // Broadcast initial status
         self.send_status_force(EngineStatus::Idle);
 
-        // Restore recording state from previous session, or fall back to
-        // autostart_on_launch for fresh installs (no persisted state).
-        let desired_state = read_recording_state().unwrap_or_else(|| {
-            if self.config.recording.autostart_on_launch {
-                PersistedRecordingState::Recording
-            } else {
-                PersistedRecordingState::Stopped
-            }
-        });
+        let desired_state = self.desired_recording_state();
 
         match desired_state {
             PersistedRecordingState::Recording => {
@@ -4976,6 +4974,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 .await;
                             }
                         }
+                        EngineCommand::SignedIn => self.handle_signed_in().await,
                         EngineCommand::Shutdown => {
                             info!("Shutdown command received");
                             #[cfg(target_os = "windows")]
@@ -5523,10 +5522,48 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         restart_process(); // spawns a replacement and exits; never returns
     }
 
+    /// The user signed in. If this is the sign-in a new install was waiting for, start recording
+    /// unless they pressed Stop.
+    async fn handle_signed_in(&mut self) {
+        if !self.waiting_for_first_sign_in {
+            return;
+        }
+        info!("First sign-in done; recording is no longer held back");
+        self.waiting_for_first_sign_in = false;
+        if let Err(e) = self.config.clear_sign_in_required() {
+            // Harmless: the next launch finds the login and clears it again.
+            warn!("Failed to save that the first sign-in is done: {:#}", e);
+        }
+        if self.desired_recording_state() == PersistedRecordingState::Recording {
+            if let Err(e) = self.start_recording().await {
+                error!("Failed to start recording after sign-in: {}", e);
+            } else {
+                self.reset_segment_timer();
+            }
+        }
+    }
+
+    /// Whether recording should be running: the state from the last run, or
+    /// autostart_on_launch for fresh installs (no persisted state).
+    fn desired_recording_state(&self) -> PersistedRecordingState {
+        read_recording_state().unwrap_or(if self.config.recording.autostart_on_launch {
+            PersistedRecordingState::Recording
+        } else {
+            PersistedRecordingState::Stopped
+        })
+    }
+
     /// Start recording
     async fn start_recording(&mut self) -> Result<()> {
         if self.current_session.is_some() {
             warn!("Recording already in progress");
+            return Ok(());
+        }
+
+        // Not an error: `handle_signed_in` starts the recording.
+        if self.waiting_for_first_sign_in {
+            info!("Recording waits for the first Google sign-in");
+            self.send_status_force(EngineStatus::SignInRequired);
             return Ok(());
         }
 

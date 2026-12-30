@@ -62,6 +62,18 @@ impl std::fmt::Display for SignInSuperseded {
 
 impl std::error::Error for SignInSuperseded {}
 
+/// The user never finished in the browser.
+#[derive(Debug)]
+pub struct SignInTimedOut;
+
+impl std::fmt::Display for SignInTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the sign-in was not finished in the browser")
+    }
+}
+
+impl std::error::Error for SignInTimedOut {}
+
 /// Marks a sign-in as running for as long as it lives.
 struct SignInAttempt(u64);
 
@@ -504,7 +516,7 @@ async fn wait_for_callback(
 
     loop {
         tokio::select! {
-            _ = &mut deadline => anyhow::bail!("Timed out waiting for the browser"),
+            _ = &mut deadline => return Err(SignInTimedOut.into()),
             _ = newest_check.tick() => {
                 if !is_newest() {
                     return Err(SignInSuperseded.into());
@@ -894,7 +906,7 @@ mod tests {
         let err = wait_for_callback(&listener, "s1", Duration::from_millis(50), || true)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("Timed out"));
+        assert!(err.is::<SignInTimedOut>());
     }
 
     #[tokio::test]
