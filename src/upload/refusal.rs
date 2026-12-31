@@ -18,6 +18,12 @@ const WARN_EVERY_SECS: i64 = 12 * 60 * 60;
 pub struct UploadRefused {
     pub reason: String,
     pub message: String,
+    /// Which sign-in the request belonged to, see [`current_sign_in`].
+    #[serde(skip)]
+    pub sign_in: u64,
+    /// The request carried a login, so the app shows "signed in".
+    #[serde(skip)]
+    pub had_token: bool,
 }
 
 impl UploadRefused {
@@ -28,13 +34,19 @@ impl UploadRefused {
             .flatten()
     }
 
-    fn is_signed_out(&self) -> bool {
+    pub fn is_signed_out(&self) -> bool {
         self.reason == "sign_in_required"
     }
 
     /// Title and text of the notification.
     pub fn notification(&self) -> (&'static str, &str) {
-        if self.is_signed_out() {
+        if self.is_signed_out() && self.had_token {
+            (
+                "Not uploading: sign in again",
+                "Your recordings are not uploading. Click the crowd-cast icon, choose \
+                 \"Sign out\", then \"Sign in with Google\".",
+            )
+        } else if self.is_signed_out() {
             (
                 "Not uploading: sign in",
                 "Your recordings are not uploading. Click the crowd-cast icon and choose \
@@ -66,8 +78,8 @@ struct Episode {
 struct Tracker {
     path: Option<PathBuf>,
     episode: Option<Episode>,
-    /// Refused since the last accepted upload, in this process.
-    refused: bool,
+    /// Counts the sign-ins in this process.
+    sign_in: u64,
     /// The user just signed in: if this account is refused, say so right away.
     just_signed_in: bool,
 }
@@ -101,9 +113,16 @@ impl Tracker {
         }
     }
 
+    /// Refused since the last accepted upload or sign-in.
+    fn is_refused(&self) -> bool {
+        self.episode.is_some()
+    }
+
     /// Record a refusal. True if the user should be told now.
     fn refused(&mut self, now: i64, refusal: &UploadRefused) -> bool {
-        self.refused = true;
+        if refusal.sign_in != self.sign_in {
+            return false; // sent before the user signed in again
+        }
         let is_new = self.episode.is_none();
         let episode = self.episode.get_or_insert(Episode {
             since: now,
@@ -127,7 +146,6 @@ impl Tracker {
 
     fn accepted(&mut self) {
         self.just_signed_in = false;
-        self.refused = false;
         if self.episode.take().is_some() {
             self.store();
         }
@@ -135,6 +153,7 @@ impl Tracker {
 
     fn signed_in(&mut self) {
         self.accepted();
+        self.sign_in += 1;
         self.just_signed_in = true;
     }
 }
@@ -148,18 +167,21 @@ static TRACKER: LazyLock<Mutex<Tracker>> = LazyLock::new(|| {
 /// The gate refused an upload. True if the user should be told now.
 pub fn record_refused(refusal: &UploadRefused) -> bool {
     let mut tracker = TRACKER.lock().unwrap();
-    let was_refused = tracker.refused;
+    let was_refused = tracker.is_refused();
     let warn_now = tracker.refused(chrono::Utc::now().timestamp(), refusal);
-    if !was_refused {
+    if tracker.is_refused() != was_refused {
         crate::auth::mark_auth_changed(); // the tray's account line shows it
     }
     warn_now
 }
 
-/// An upload went through.
-pub fn record_accepted() {
+/// The gate accepted an upload that was sent with login number `sign_in`.
+pub fn record_accepted(sign_in: u64) {
     let mut tracker = TRACKER.lock().unwrap();
-    let was_refused = tracker.refused;
+    if sign_in != tracker.sign_in {
+        return; // sent before the user signed in again
+    }
+    let was_refused = tracker.is_refused();
     tracker.accepted();
     if was_refused {
         crate::auth::mark_auth_changed();
@@ -171,9 +193,15 @@ pub fn record_signed_in() {
     TRACKER.lock().unwrap().signed_in();
 }
 
-/// Whether the last upload attempt was refused.
+/// Number of the current sign-in. An answer to a request from an earlier one says nothing about
+/// the account signed in now.
+pub fn current_sign_in() -> u64 {
+    TRACKER.lock().unwrap().sign_in
+}
+
+/// Whether the server refuses this account, as far as we know.
 pub fn is_refused() -> bool {
-    TRACKER.lock().unwrap().refused
+    TRACKER.lock().unwrap().is_refused()
 }
 
 #[cfg(test)]
@@ -187,6 +215,8 @@ mod tests {
         UploadRefused {
             reason: reason.into(),
             message: "why".into(),
+            sign_in: 0,
+            had_token: false,
         }
     }
 
@@ -218,18 +248,35 @@ mod tests {
         let r = refusal("sign_in_required");
         t.refused(T0, &r);
         t.accepted();
-        assert!(!t.refused);
+        assert!(!t.is_refused());
         assert!(!t.refused(T0 + HOUR, &r));
     }
 
     #[test]
     fn a_refused_new_account_is_reported_at_once_but_only_once() {
+        let at_sign_in = |sign_in, reason| UploadRefused {
+            sign_in,
+            ..refusal(reason)
+        };
         let mut t = Tracker::default();
         t.signed_in();
-        assert!(t.refused(T0, &refusal("not_accepted")));
-        assert!(!t.refused(T0 + HOUR, &refusal("not_accepted")));
+        // The answer to a request from before the sign-in neither counts nor uses this up.
+        assert!(!t.refused(T0, &at_sign_in(0, "not_accepted")));
+        assert!(!t.is_refused());
+        assert!(t.refused(T0, &at_sign_in(1, "not_accepted")));
+        assert!(!t.refused(T0 + HOUR, &at_sign_in(1, "not_accepted")));
         t.signed_in();
-        assert!(!t.refused(T0, &refusal("sign_in_required")));
+        assert!(!t.refused(T0, &at_sign_in(2, "sign_in_required")));
+    }
+
+    #[test]
+    fn the_text_fits_the_menu() {
+        let mut r = refusal("sign_in_required");
+        assert!(!r.notification().1.contains("Sign out"));
+        r.had_token = true;
+        assert!(r.notification().1.contains("Sign out"));
+        r.reason = "not_accepted".into();
+        assert_eq!(r.notification().1, "why");
     }
 
     #[test]
