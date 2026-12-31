@@ -47,7 +47,10 @@ pub enum EngineCommand {
     SessionUnlocked,
     /// The user is signed in with Google. Also sent once at startup, so it must be harmless when
     /// nothing changed.
-    SignedIn,
+    SignedIn {
+        /// Whether the login is saved and survives a restart
+        stored: bool,
+    },
     /// The user chose to sign out: stop recording until they sign in again
     SignedOut,
     /// Shutdown the engine

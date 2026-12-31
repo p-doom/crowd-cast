@@ -705,7 +705,7 @@ fn main() -> Result<()> {
     }
 
     // Create engine channels
-    let (cmd_tx, cmd_rx, status_tx, _status_rx) = create_engine_channels();
+    let (cmd_tx, cmd_rx, status_tx, tray_status_rx) = create_engine_channels();
 
     // Initialize optional Google OAuth auth manager
     let auth_manager = new_auth_manager().map(|mgr| {
@@ -751,9 +751,10 @@ fn main() -> Result<()> {
         });
     });
 
-    // Sign-in prompt, before the tray starts: once after setup, and on every launch while a new
-    // install still waits for its first sign-in. The dialog blocks only this (main) thread.
-    if post_setup_run || config.capture.sign_in_required {
+    // Sign-in prompt: once after setup, and now and then while a new install still waits for its
+    // first sign-in. Not on every launch, because the app restarts itself often.
+    if post_setup_run || (config.capture.sign_in_required && sign_in_reminder_due()) {
+        remember_sign_in_prompt();
         prompt_signin(&auth_manager, &runtime, config.capture.sign_in_required);
         // The prompt has had its one run; drop the carried marker so it never repeats.
         #[cfg(target_os = "windows")]
@@ -846,7 +847,6 @@ fn main() -> Result<()> {
     #[cfg(not(no_tray))]
     {
         let tray_cmd_tx = cmd_tx.clone();
-        let tray_status_rx = status_tx.subscribe();
 
         info!("Starting system tray on main thread");
 
@@ -949,6 +949,31 @@ fn sign_in_required_after_setup(first_setup: bool, signed_in: Option<bool>) -> b
     cfg!(any(target_os = "macos", target_os = "windows")) && first_setup && signed_in == Some(false)
 }
 
+/// When the sign-in prompt was last shown (the file's age).
+fn sign_in_prompt_path() -> Option<std::path::PathBuf> {
+    directories::ProjectDirs::from("dev", "crowd-cast", "agent")
+        .map(|p| p.data_dir().join("sign_in_prompted"))
+}
+
+/// Whether to ask again: twice a day while nothing records without the sign-in.
+fn sign_in_reminder_due() -> bool {
+    const REMIND_EVERY: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+    sign_in_prompt_path()
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+        // A time in the future (the clock was changed) counts as due.
+        .and_then(|shown| shown.elapsed().ok())
+        .map_or(true, |age| age >= REMIND_EVERY)
+}
+
+fn remember_sign_in_prompt() {
+    let Some(path) = sign_in_prompt_path() else {
+        return;
+    };
+    if let Err(e) = std::fs::write(&path, "") {
+        warn!("Could not store when the sign-in prompt was shown: {}", e);
+    }
+}
+
 /// Ask the user to sign in with Google.
 ///
 /// "Later" is always possible, so nobody is stuck in a dialog when their sign-in fails. If
@@ -978,11 +1003,14 @@ fn prompt_signin(
                 "You can also sign in later from the crowd-cast icon."
             }
         );
-        if ui::dialogs::ask("Sign in to crowd-cast", &text, "Sign In", "Later") {
-            ui::start_sign_in(auth.clone(), runtime.clone());
-        } else {
-            info!("User chose to sign in later (required: {})", required);
-        }
+        let (auth, runtime) = (auth.clone(), runtime.clone());
+        ui::dialogs::ask_in_background(
+            "Sign in to crowd-cast",
+            text,
+            "Sign In",
+            "Later",
+            move || ui::start_sign_in_unless_done(auth, runtime),
+        );
     }
 
     // The agent process must never initialize GTK (it owns libobs, whose Wayland path runs a

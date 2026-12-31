@@ -861,15 +861,20 @@ fn recent_restart_timestamps(body: &str, now: u64, drop_future: bool) -> Vec<u64
 /// Fails OPEN: on any file-I/O or path error the restart is allowed (a missing
 /// tray icon from an occasional extra restart is fine; being unable to restart
 /// at all is worse). Never panics.
+///
+/// Also refuses while a sign-in is running, because a restart would kill the listener waiting for
+/// Google's redirect (PDOOM-2050). A sign-in ends by itself after a few minutes, so this is only
+/// for callers that ask again; the others use [`restart_allowed_even_during_sign_in`]. Not logged:
+/// some callers ask every second.
 #[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
 fn restart_allowed_with_backoff() -> bool {
-    // A restart now would kill the listener waiting for Google's redirect (PDOOM-2050). Every
-    // caller retries, and a sign-in ends by itself after a few minutes. Not logged: some callers
-    // ask every second.
-    if crate::auth::sign_in_in_progress() {
-        return false;
-    }
+    !crate::auth::sign_in_in_progress() && restart_allowed_even_during_sign_in()
+}
 
+/// [`restart_allowed_with_backoff`] for callers that ask only once: without the restart,
+/// recording could stay broken, which is worse than a sign-in the user has to repeat.
+#[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
+fn restart_allowed_even_during_sign_in() -> bool {
     let Some(path) = restart_history_path() else {
         return true; // fail open
     };
@@ -2381,6 +2386,9 @@ unintended app video."
             && !self.is_paused
             && desired_target.is_some()
             && !self.capture_enabled
+            // The switch waits for the sign-in to end (see `apply_pending_app_switch`). What is
+            // typed until then, maybe a password, belongs to no video.
+            && !(cfg!(target_os = "linux") && crate::auth::sign_in_in_progress())
     }
 
     fn buffer_transition_input_event(&mut self, target_app: &str, event: InputEvent) {
@@ -3002,8 +3010,19 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         scheduled_at: Instant::now() + Duration::from_secs(1),
                     });
                     #[cfg(all(target_os = "macos", not(no_tray)))]
-                    self.pause_for_dead_capture(app);
-                    self.update_capture_enabled(should_capture, target_app.as_deref());
+                    {
+                        self.pause_for_dead_capture(app);
+                        self.update_capture_enabled(should_capture, target_app.as_deref());
+                    }
+                    // Linux has no such pause. Treat the app like an untracked one instead, or
+                    // the video keeps showing the previous app.
+                    #[cfg(not(all(target_os = "macos", not(no_tray))))]
+                    {
+                        if let Err(e) = self.capture_ctx.switch_active_app_capture(None) {
+                            warn!("Failed to blank the capture during the sign-in: {}", e);
+                        }
+                        self.update_capture_enabled(false, None);
+                    }
                     return;
                 }
                 info!(
@@ -4362,7 +4381,6 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         match result {
                             Ok(()) => {
                                 info!("Successfully uploaded segment {}", chunk_id);
-                                crate::upload::refusal::record_accepted();
                                 remove_pending_upload(&chunk_id);
                             }
                             // The server refuses the account, not this segment. Keep it due, so
@@ -4412,6 +4430,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 if delay > MAX_RETRY_BACKOFF {
                                     delay = MAX_RETRY_BACKOFF;
                                 }
+                                crate::upload::refusal::record_no_answer(delay);
                                 let now = Instant::now();
                                 let retry_item = RetryItem {
                                     segment,
@@ -4633,6 +4652,9 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             }
             PersistedRecordingState::Stopped | PersistedRecordingState::SignedOut => {
                 info!("Recording state: {:?} (not auto-starting)", desired_state);
+                if desired_state == PersistedRecordingState::SignedOut {
+                    self.send_status_force(EngineStatus::SignInRequired);
+                }
             }
         }
 
@@ -5052,7 +5074,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 .await;
                             }
                         }
-                        EngineCommand::SignedIn => self.handle_signed_in().await,
+                        EngineCommand::SignedIn { stored } => self.handle_signed_in(stored).await,
                         EngineCommand::SignedOut => self.handle_signed_out().await,
                         EngineCommand::Shutdown => {
                             info!("Shutdown command received");
@@ -5488,7 +5510,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // which recovery uploads. If the restart backoff refuses, fall through to the graceful
         // path below, unchanged.
         #[cfg(target_os = "windows")]
-        if restart_allowed_with_backoff() {
+        if restart_allowed_even_during_sign_in() {
             info!(
                 "Resume after suspend: skipping OBS stop (frame backlog), restarting for a fresh context"
             );
@@ -5603,11 +5625,14 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
 
     /// The user is signed in. Start recording if it was waiting for that: a new install's first
     /// sign-in, or the return after signing out. Never against the user's own Stop.
-    async fn handle_signed_in(&mut self) {
+    async fn handle_signed_in(&mut self, stored: bool) {
         let was_waiting = std::mem::take(&mut self.waiting_for_first_sign_in);
         if was_waiting {
             info!("First sign-in done; recording is no longer held back");
-            if let Err(e) = self.config.clear_sign_in_required() {
+            if !stored {
+                // Signed out again after a restart, so the next launch must still wait.
+                warn!("The login could not be saved; keeping the first sign-in required");
+            } else if let Err(e) = self.config.clear_sign_in_required() {
                 // Harmless: the next launch finds the login and clears it again.
                 warn!("Failed to save that the first sign-in is done: {:#}", e);
             }
@@ -5624,9 +5649,15 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         if start {
             if let Err(e) = self.start_recording().await {
                 error!("Failed to start recording after sign-in: {}", e);
+                self.send_status_force(EngineStatus::Error(format!(
+                    "Failed to start recording: {}",
+                    e
+                )));
             } else {
                 self.reset_segment_timer();
             }
+        } else if was_waiting {
+            self.send_status_force(EngineStatus::Idle);
         }
     }
 
@@ -5641,7 +5672,46 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         if let Err(e) = self.stop_recording().await {
             error!("Failed to stop recording after sign-out: {}", e);
         }
+        // It gives up before it stops OBS if it cannot save the input events (a full disk). The
+        // user was told that recording stops, so stop it without them.
+        if self.current_session.is_some() {
+            let stopped = obs_call_with_watchdog(
+                || tokio::task::block_in_place(|| self.capture_ctx.stop_recording()),
+                "sign-out: stop_recording",
+            );
+            if let Err(e) = stopped {
+                error!("Recording could not be stopped after sign-out: {}", e);
+                self.send_status_force(EngineStatus::Error(format!(
+                    "Recording could not be stopped: {}",
+                    e
+                )));
+                return;
+            }
+            self.clear_session();
+        }
         self.reset_segment_timer();
+        self.send_status_force(EngineStatus::SignInRequired);
+    }
+
+    /// Forget the session after its OBS output has stopped.
+    fn clear_session(&mut self) {
+        self.current_session = None;
+        self.recording_start_ns = None;
+        self.main_session_id = None;
+        self.segment_index = 0;
+        self.is_paused = false;
+        self.idle_paused = false;
+        // Never strand the dead-capture flag across a manual stop or a suspend/resume restart
+        // (it must only ever describe the CURRENT recording's pause).
+        self.capture_dead_paused = false;
+        self.pending_app_switch = None;
+        self.segment_timer = None;
+        self.clear_capture_watchdog();
+        self.clear_pending_input_transition();
+        self.last_emitted_context = None;
+
+        // Clear the original display since we're no longer recording
+        self.display_monitor.clear_original_display();
     }
 
     /// Whether recording should be running: the state from the last run, or
@@ -5942,23 +6012,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             }
         }
 
-        self.current_session = None;
-        self.recording_start_ns = None;
-        self.main_session_id = None;
-        self.segment_index = 0;
-        self.is_paused = false;
-        self.idle_paused = false;
-        // Never strand the dead-capture flag across a manual stop or a suspend/resume restart
-        // (it must only ever describe the CURRENT recording's pause).
-        self.capture_dead_paused = false;
-        self.pending_app_switch = None;
-        self.segment_timer = None;
-        self.clear_capture_watchdog();
-        self.clear_pending_input_transition();
-        self.last_emitted_context = None;
-
-        // Clear the original display since we're no longer recording
-        self.display_monitor.clear_original_display();
+        self.clear_session();
 
         self.send_status_force(EngineStatus::Idle);
 
@@ -6625,7 +6679,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // handler cannot restart-loop. macOS/Linux keep today's log-and-continue behaviour: the
         // display-change path is stable there, so we do not perturb it (Windows-only by request).
         #[cfg(target_os = "windows")]
-        if (!reset_ok || !recording_restored) && restart_allowed_with_backoff() {
+        if (!reset_ok || !recording_restored) && restart_allowed_even_during_sign_in() {
             error!(
                 "Display-change reinit failed to restore capture (reset_ok={reset_ok}, \
                  recording_restored={recording_restored}); restarting for a fresh OBS context \

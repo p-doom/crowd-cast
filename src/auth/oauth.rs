@@ -110,6 +110,8 @@ pub struct AuthState {
 pub struct AuthManager {
     /// Cached auth state (None if not logged in).
     state: Option<AuthState>,
+    /// Whether the login is on disk too, so that it survives a restart.
+    stored: bool,
     /// Google refused the saved login (revoked or expired for good); only a new sign-in helps.
     login_rejected: bool,
     /// Google OAuth client ID (compile-time).
@@ -153,6 +155,7 @@ impl AuthManager {
         }
 
         Self {
+            stored: state.is_some(),
             state,
             login_rejected: false,
             client_id: client_id.to_string(),
@@ -171,6 +174,11 @@ impl AuthManager {
     /// Whether the user is signed in with a login Google still accepts, as far as we know.
     pub fn is_authenticated(&self) -> bool {
         self.state.is_some() && !self.login_rejected
+    }
+
+    /// Whether the login survives a restart. False if it could not be written to disk.
+    pub fn is_stored(&self) -> bool {
+        self.stored
     }
 
     /// Get the user's email for display. None when signed out or when the login was rejected.
@@ -213,6 +221,14 @@ impl AuthManager {
         }
     }
 
+    /// The server did not accept this token although it has not expired by our clock, which may be
+    /// wrong. Get a new one next time.
+    pub fn distrust_token(&mut self, token: &str) {
+        if let Some(state) = self.state.as_mut().filter(|s| s.id_token == token) {
+            state.token_expiry = chrono::DateTime::UNIX_EPOCH.to_rfc3339();
+        }
+    }
+
     /// Take over a finished sign-in.
     fn complete_sign_in(&mut self, tokens: TokenResponse) -> Result<AuthState> {
         let claims = decode_id_token_claims(&tokens.id_token)?;
@@ -246,7 +262,9 @@ impl AuthManager {
     /// Use `state` from now on, and store it. A failed write is not fatal: the login works until
     /// the process ends, which beats uploading nothing.
     fn set_state(&mut self, state: AuthState) {
-        if let Err(e) = self.save(&state) {
+        let saved = self.save(&state);
+        self.stored = saved.is_ok();
+        if let Err(e) = saved {
             warn!(
                 "Could not store the login, it will be lost on restart: {:#}",
                 e
@@ -276,7 +294,7 @@ impl AuthManager {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            if is_invalid_grant(&body) {
+            if is_permanent_rejection(&body) {
                 self.login_rejected = true;
                 mark_auth_changed();
             }
@@ -305,16 +323,21 @@ impl AuthManager {
         Ok(())
     }
 
+    /// Delete the saved login without waiting for the lock, which a token refresh can hold for a
+    /// while. Call it before [`Self::logout`], so that quitting in between still signs out.
+    pub fn delete_saved_login() {
+        if let Some(path) = Self::auth_path() {
+            delete_login_files(&path);
+        }
+    }
+
     /// Log out: delete auth.json and clear state.
     pub fn logout(&mut self) {
         if let Some(path) = &self.path {
-            if let Err(e) = std::fs::remove_file(path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    warn!("Could not delete the saved login {:?}: {}", path, e);
-                }
-            }
+            delete_login_files(path);
         }
         self.state = None;
+        self.stored = false;
         self.login_rejected = false;
         mark_auth_changed();
         info!("Logged out");
@@ -348,12 +371,29 @@ fn load_auth_state(path: &Path) -> Result<Option<AuthState>> {
         .with_context(|| format!("{:?} is damaged", path))
 }
 
+/// Where a new login is written before it replaces the old one.
+fn temp_path(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
+}
+
+fn delete_login_files(path: &Path) {
+    for file in [path.to_path_buf(), temp_path(path)] {
+        let deleted = retry_io(|| match std::fs::remove_file(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        });
+        if let Err(e) = deleted {
+            warn!("Could not delete the saved login {:?}: {}", file, e);
+        }
+    }
+}
+
 /// Replace `path` in one step, so a crash or restart mid-write leaves the old file intact
 /// instead of a truncated one that signs the user out. Owner-only on Unix from the start.
 fn write_private_file_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
 
-    let tmp = path.with_extension("json.tmp");
+    let tmp = temp_path(path);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -371,7 +411,9 @@ fn write_private_file_atomically(path: &Path, contents: &str) -> std::io::Result
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    retry_io(|| std::fs::rename(&tmp, path))
+    retry_io(|| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp); // it holds the login
+    })
 }
 
 /// Retry briefly: on Windows a virus scanner or backup can hold the file for a moment.
@@ -389,11 +431,21 @@ fn expiry_after(expires_in_secs: u64) -> String {
     (chrono::Utc::now() + chrono::Duration::seconds(expires_in_secs as i64)).to_rfc3339()
 }
 
-/// Google's answer when a refresh token is no longer valid. Anything else (a 5xx, a captive
-/// portal, a rate limit) may pass, so it must not count as signed out.
-fn is_invalid_grant(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .is_ok_and(|v| v.get("error").and_then(|e| e.as_str()) == Some("invalid_grant"))
+/// Google's answers when a saved login will never work again: revoked or expired, or damaged
+/// (older versions stored an empty refresh token if Google sent none). Anything else (a 5xx, a
+/// captive portal, a rate limit) may pass, so it must not count as signed out.
+fn is_permanent_rejection(body: &str) -> bool {
+    const PERMANENT: [&str; 4] = [
+        "invalid_grant",
+        "invalid_request",
+        "invalid_client",
+        "unauthorized_client",
+    ];
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+        v.get("error")
+            .and_then(|e| e.as_str())
+            .is_some_and(|e| PERMANENT.contains(&e))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +457,20 @@ fn is_invalid_grant(body: &str) -> bool {
 /// ends this one with [`SignInSuperseded`], so a second click always gets a fresh browser tab.
 pub async fn sign_in(auth: &Arc<Mutex<AuthManager>>) -> Result<AuthState> {
     let attempt = SignInAttempt::begin();
+    match run_sign_in(auth, &attempt).await {
+        // However it failed: the user is already busy with the newer one.
+        Err(e) if !attempt.is_newest() && !e.is::<SignInSuperseded>() => {
+            debug!("A replaced sign-in failed: {:#}", e);
+            Err(SignInSuperseded.into())
+        }
+        result => result,
+    }
+}
+
+async fn run_sign_in(
+    auth: &Arc<Mutex<AuthManager>>,
+    attempt: &SignInAttempt,
+) -> Result<AuthState> {
     info!("Starting Google OAuth login flow...");
 
     let (client_id, client_secret, token_url) = {
@@ -453,7 +519,9 @@ pub async fn sign_in(auth: &Arc<Mutex<AuthManager>>) -> Result<AuthState> {
         if !attempt.is_newest() {
             return Err(SignInSuperseded.into());
         }
-        let state = auth.lock().await.complete_sign_in(tokens)?;
+        let mut mgr = auth.lock().await;
+        let state = mgr.complete_sign_in(tokens)?;
+        // Still under the lock: whoever gets the new token must also see the new sign-in.
         crate::upload::refusal::record_signed_in();
         Ok(state)
     }
@@ -557,18 +625,21 @@ async fn wait_for_callback(
 }
 
 /// The path and query of an HTTP request, or None if the connection sends none.
+///
+/// Reads all headers: closing a socket with unread data resets the connection, and the browser
+/// may then show an error instead of our page.
 async fn read_request_target(stream: &mut TcpStream) -> Option<String> {
-    const MAX_REQUEST_LINE: usize = 8 * 1024;
+    const MAX_REQUEST: usize = 64 * 1024;
     let mut request = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !request.contains(&b'\n') {
-        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf)).await;
-        match read {
-            Ok(Ok(n)) if n > 0 && request.len() < MAX_REQUEST_LINE => {
-                request.extend_from_slice(&buf[..n])
-            }
-            _ => return None,
+    let mut buf = [0u8; 4096];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < MAX_REQUEST {
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => request.extend_from_slice(&buf[..n]),
+            _ => break,
         }
+    }
+    if !request.contains(&b'\n') {
+        return None;
     }
     let request = String::from_utf8_lossy(&request);
     let line = request.lines().next()?;
@@ -907,6 +978,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callback_reads_all_headers_before_answering() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = format!("GET /?a=b HTTP/1.1\r\nCookie: {}\r\n\r\n", "x".repeat(9000));
+        browser.write_all(request.as_bytes()).await.unwrap();
+        let target = read_request_target(&mut stream).await;
+        assert_eq!(target.as_deref(), Some("/?a=b"));
+        assert!(stream.try_read(&mut [0u8; 1]).is_err(), "unread data left");
+    }
+
+    #[tokio::test]
     async fn abandoned_sign_in_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let err = wait_for_callback(&listener, "s1", Duration::from_millis(50), || true)
@@ -956,6 +1041,34 @@ mod tests {
         reloaded.logout();
         assert!(!dir.path().exists());
         assert!(!dir.manager("unused").is_authenticated());
+    }
+
+    #[tokio::test]
+    async fn a_token_the_server_refused_is_replaced() {
+        let dir = TempAuth::new();
+        let body = format!(r#"{{"id_token":"{}","expires_in":3600}}"#, id_token("new"));
+        let mut mgr = dir.manager(&fake_google("200 OK", body).await);
+        mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
+        mgr.distrust_token("some older token");
+        assert_eq!(mgr.get_valid_token().await.unwrap(), Some(id_token("a")));
+        mgr.distrust_token(&id_token("a"));
+        assert_eq!(mgr.get_valid_token().await.unwrap(), Some(id_token("new")));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_copy_of_the_login() {
+        let dir = TempAuth::new();
+        std::fs::create_dir_all(dir.path().join("in-the-way")).unwrap();
+        assert!(write_private_file_atomically(&dir.path(), "secret").is_err());
+        assert!(!temp_path(&dir.path()).exists());
+    }
+
+    #[test]
+    fn only_permanent_answers_reject_the_login() {
+        assert!(is_permanent_rejection(r#"{"error":"invalid_grant"}"#));
+        assert!(is_permanent_rejection(r#"{"error":"invalid_request"}"#));
+        assert!(!is_permanent_rejection(r#"{"error":"internal_failure"}"#));
+        assert!(!is_permanent_rejection("<html>portal</html>"));
     }
 
     #[test]
@@ -1010,8 +1123,10 @@ mod tests {
         let mut mgr = dir.manager(&fake_google("200 OK", body).await);
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         mgr.state.as_mut().unwrap().token_expiry = "not a date".to_string();
+        assert!(mgr.is_stored());
         mgr.path = Some(dir.0.join("missing-file").join("\0"));
         assert!(mgr.get_valid_token().await.unwrap().is_some());
+        assert!(!mgr.is_stored());
     }
 
     #[test]

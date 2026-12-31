@@ -1,9 +1,37 @@
 //! Native two-button questions, used by the sign-in flow. macOS and Windows only.
 
-/// Ask a question and wait for the answer. True if the user chose `primary`.
-/// Blocks, and must run on the main thread.
+use std::sync::atomic::{AtomicBool, Ordering};
+use tracing::info;
+
+/// Ask a question and call `on_primary` if the user chose `primary`. Runs on its own thread: the
+/// tray loop handles unlocks and updates, and must not wait for an answer that may take hours.
+/// One question at a time; a second one meanwhile is dropped.
+pub fn ask_in_background(
+    title: &'static str,
+    text: String,
+    primary: &'static str,
+    secondary: &'static str,
+    on_primary: impl FnOnce() + Send + 'static,
+) {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if OPEN.swap(true, Ordering::SeqCst) {
+        info!("Not asking \"{}\": another question is still open", title);
+        return;
+    }
+    std::thread::spawn(move || {
+        let chose_primary = ask(title, &text, primary, secondary);
+        OPEN.store(false, Ordering::SeqCst);
+        let answer = if chose_primary { primary } else { secondary };
+        info!("\"{}\" was answered with \"{}\"", title, answer);
+        if chose_primary {
+            on_primary();
+        }
+    });
+}
+
+/// Show the question and wait for the answer.
 #[cfg(target_os = "macos")]
-pub fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> bool {
+fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> bool {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int};
     extern "C" {
@@ -26,14 +54,14 @@ pub fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> bool {
     }
 }
 
-/// Ask a question and wait for the answer. True if the user chose `primary`.
+/// Show the question and wait for the answer.
 /// Windows message boxes only have fixed Yes/No labels, so the text explains them.
 ///
 /// MB_TOPMOST | MB_SETFOREGROUND: the first box opens before the tray exists and, after a
 /// fresh install, in a process relaunched by the hidden OBS bootstrap updater, so a plain box
 /// can land behind the browser or installer and look like it never appeared (#189).
 #[cfg(target_os = "windows")]
-pub fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> bool {
+fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{

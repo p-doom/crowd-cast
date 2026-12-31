@@ -116,8 +116,8 @@ void app_selection_free_result(AppSelectionResult *result);
 // Two-button question (sign-in dialogs)
 // ============================================================================
 
-// Show a modal alert with two buttons; `primary` is the default. Must run on the main thread.
-// Returns 1 if the user chose `primary`.
+// Show an alert with two buttons; `primary` is the default. Blocks the calling thread until it is
+// answered, so do not call it on the main thread. Returns 1 if the user chose `primary`.
 int show_question_alert(const char *title, const char *text, const char *primary,
                         const char *secondary);
 
