@@ -109,8 +109,9 @@ impl Episode {
     fn ask_again_at(&self) -> i64 {
         match self.new_token_retry_at {
             // Not made yet. Other requests that were already on their way with the old token are
-            // refused too, and must not cancel it.
-            Some(at) if self.last_refused < at => at,
+            // refused too, and must not cancel it. Further away than that means the clock was set
+            // back after the retry.
+            Some(at) if (1..=NEW_TOKEN_RETRY_SECS).contains(&(at - self.last_refused)) => at,
             _ => self.last_refused + ASK_AGAIN_SECS,
         }
     }
@@ -431,6 +432,12 @@ mod tests {
         assert!(t.may_try(T0 + 31 + ASK_AGAIN_SECS));
         t.refused(T0 + 31 + ASK_AGAIN_SECS, &r);
         assert!(!t.may_try(T0 + 100 + ASK_AGAIN_SECS));
+        // The clock is set back by two hours: one try, then the normal interval again.
+        let back = T0 - 2 * HOUR;
+        assert!(t.may_try(back));
+        t.refused(back, &r);
+        assert!(!t.may_try(back + ASK_AGAIN_SECS - 1));
+        assert!(t.may_try(back + ASK_AGAIN_SECS));
         // After an accepted upload a new series starts.
         t.accepted();
         t.refused(T0 + HOUR, &r);
