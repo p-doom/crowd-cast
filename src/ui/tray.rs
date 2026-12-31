@@ -186,7 +186,11 @@ fn compute_auth_display(
     let mgr = auth.try_lock().ok()?;
     Some(match mgr.email() {
         Some(email) => AuthDisplay {
-            account_text: format!("Signed in as {}", email),
+            account_text: if crate::upload::refusal::is_refused() {
+                format!("Uploads refused for {}", email)
+            } else {
+                format!("Signed in as {}", email)
+            },
             sign_action_text: "Sign out".to_string(),
             signed_in: true,
         },
@@ -204,7 +208,7 @@ struct AuthDisplay {
 impl AuthDisplay {
     fn signed_out() -> Self {
         Self {
-            account_text: String::new(),
+            account_text: "Not uploading: sign in".to_string(),
             sign_action_text: "Sign in with Google".to_string(),
             signed_in: false,
         }
@@ -247,10 +251,10 @@ impl TrayApp {
         let updater = UpdaterController::new();
 
         // Compute initial auth display state
-        let auth_display = compute_auth_display(&auth).unwrap_or_else(|| {
-            crate::auth::mark_auth_changed(); // look again from the tray loop
-            AuthDisplay::signed_out()
-        });
+        let auth_display = compute_auth_display(&auth).unwrap_or_else(AuthDisplay::signed_out);
+        // Look again from the tray loop, which also tells the engine if we are signed in. That
+        // covers a sign-in whose process ended before the engine heard of it.
+        crate::auth::mark_auth_changed();
 
         let uploads_paused = directories::ProjectDirs::from("dev", "crowd-cast", "agent")
             .and_then(|p| std::fs::read_to_string(p.data_dir().join("uploads_paused")).ok())
@@ -598,6 +602,21 @@ impl TrayApp {
         };
 
         if self.auth_display.signed_in {
+            // Linux has no dialog here, so it signs out as before and keeps recording.
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                if !super::dialogs::ask(
+                    "Sign out of crowd-cast?",
+                    "Recording stops, and nothing uploads until you sign in again.",
+                    "Sign Out",
+                    "Cancel",
+                ) {
+                    return;
+                }
+                if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedOut) {
+                    error!("Failed to stop recording for the sign-out: {}", e);
+                }
+            }
             info!("Signing out...");
             std::thread::spawn(move || rt.block_on(async { auth.lock().await.logout() }));
             return;

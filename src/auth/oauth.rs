@@ -182,12 +182,15 @@ impl AuthManager {
     }
 
     /// Get a valid ID token, refreshing if necessary.
-    /// Returns None if not authenticated or refresh fails.
-    pub async fn get_valid_token(&mut self) -> Option<String> {
+    /// None if signed out, which includes a login Google no longer accepts. An error if the
+    /// refresh failed for a reason that may pass, such as no internet.
+    pub async fn get_valid_token(&mut self) -> Result<Option<String>> {
         if self.login_rejected {
-            return None;
+            return Ok(None);
         }
-        let state = self.state.as_ref()?;
+        let Some(state) = self.state.as_ref() else {
+            return Ok(None);
+        };
 
         // Use the token unless it expires within 5 minutes. An unreadable expiry counts as
         // expired: a refresh repairs it.
@@ -195,17 +198,18 @@ impl AuthManager {
         if chrono::DateTime::parse_from_rfc3339(&state.token_expiry)
             .is_ok_and(|expiry| expiry > chrono::Utc::now() + buffer)
         {
-            return Some(state.id_token.clone());
+            return Ok(Some(state.id_token.clone()));
         }
 
         // Token expired or expiring soon — refresh
         info!("ID token expiring soon, refreshing...");
         match self.refresh_token().await {
-            Ok(()) => self.state.as_ref().map(|s| s.id_token.clone()),
-            Err(e) => {
-                warn!("Token refresh failed: {}", e);
-                None
+            Ok(()) => Ok(self.state.as_ref().map(|s| s.id_token.clone())),
+            Err(e) if self.login_rejected => {
+                warn!("Google no longer accepts the saved login: {:#}", e);
+                Ok(None)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -449,7 +453,9 @@ pub async fn sign_in(auth: &Arc<Mutex<AuthManager>>) -> Result<AuthState> {
         if !attempt.is_newest() {
             return Err(SignInSuperseded.into());
         }
-        auth.lock().await.complete_sign_in(tokens)
+        let state = auth.lock().await.complete_sign_in(tokens)?;
+        crate::upload::refusal::record_signed_in();
+        Ok(state)
     }
     .await;
     respond(&mut browser, &result_page(&result)).await;
@@ -979,11 +985,11 @@ mod tests {
         let mut mgr = dir.manager(&url);
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         expire(&mut mgr);
-        assert!(mgr.get_valid_token().await.is_none());
+        assert!(mgr.get_valid_token().await.unwrap().is_none());
         assert!(!mgr.is_authenticated());
         assert_eq!(mgr.email(), None);
         mgr.complete_sign_in(tokens("a", Some("r2"))).unwrap();
-        assert!(mgr.get_valid_token().await.is_some());
+        assert!(mgr.get_valid_token().await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -993,7 +999,7 @@ mod tests {
         let mut mgr = dir.manager(&url);
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         expire(&mut mgr);
-        assert!(mgr.get_valid_token().await.is_none());
+        assert!(mgr.get_valid_token().await.is_err());
         assert!(mgr.is_authenticated());
     }
 
@@ -1005,7 +1011,7 @@ mod tests {
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         mgr.state.as_mut().unwrap().token_expiry = "not a date".to_string();
         mgr.path = Some(dir.0.join("missing-file").join("\0"));
-        assert!(mgr.get_valid_token().await.is_some());
+        assert!(mgr.get_valid_token().await.unwrap().is_some());
     }
 
     #[test]

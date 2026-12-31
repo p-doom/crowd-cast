@@ -55,6 +55,7 @@ mod ffi {
         );
         pub fn notifications_show_upload_queue_warning(count: usize);
         pub fn notifications_show_capture_stuck();
+        pub fn notifications_show_message(title: *const c_char, body: *const c_char);
         pub fn notifications_is_authorized() -> i32;
     }
 }
@@ -415,6 +416,19 @@ pub fn show_upload_queue_warning_notification(count: usize) {
         count
     );
     emit("Uploads paused", &body);
+}
+
+/// Tell the user that the server refuses their uploads.
+pub fn show_upload_refused_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        // The text comes from the server; a NUL in it must not lose the notification.
+        let c = |s: &str| CString::new(s.replace('\0', "")).expect("no NUL left");
+        let (title, body) = (c(title), c(body));
+        unsafe { ffi::notifications_show_message(title.as_ptr(), body.as_ptr()) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    emit(title, body);
 }
 
 /// Show notification when post-wizard setup starts

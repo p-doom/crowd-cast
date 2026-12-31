@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use super::refusal::UploadRefused;
 use crate::auth::AuthManager;
 use crate::config::Config;
 use crate::data::CompletedChunk;
@@ -58,11 +59,14 @@ impl Uploader {
         }
     }
 
-    /// Get a valid auth token if authenticated, or None.
-    async fn get_auth_token(&self) -> Option<String> {
-        let auth = self.auth.as_ref()?;
-        let mut mgr = auth.lock().await;
-        mgr.get_valid_token().await
+    /// Get a valid auth token, or None if signed out. An error means "signed in, but the token
+    /// could not be refreshed right now": sending the request without a token would get a
+    /// misleading "sign in" back.
+    async fn get_auth_token(&self) -> Result<Option<String>> {
+        match &self.auth {
+            Some(auth) => auth.lock().await.get_valid_token().await,
+            None => Ok(None),
+        }
     }
 
     fn compile_time_endpoint() -> Option<&'static str> {
@@ -132,6 +136,9 @@ impl Uploader {
         // Keep the status and (a slice of) the body in the error: a gateway or Lambda rejection
         // used to surface only as "missing field `uploadUrl`", which hid the real cause.
         let preview = || body.chars().take(300).collect::<String>();
+        if let Some(refused) = UploadRefused::from_response(status.as_u16(), &body) {
+            return Err(refused.into());
+        }
         if !status.is_success() {
             anyhow::bail!(
                 "Pre-signed URL request returned HTTP {} — {}",
@@ -175,7 +182,7 @@ impl Uploader {
             env!("CARGO_PKG_VERSION")
         };
         let user_id = Self::compute_user_id();
-        let auth_token = self.get_auth_token().await;
+        let auth_token = self.get_auth_token().await?;
         let auth_token_ref = auth_token.as_deref();
 
         // 1. Get pre-signed URL for video (if path is available)
@@ -344,7 +351,7 @@ impl Uploader {
             env!("CARGO_PKG_VERSION")
         };
         let user_id = Self::compute_user_id();
-        let auth_token = self.get_auth_token().await;
+        let auth_token = self.get_auth_token().await?;
 
         let file_name = format!("logs/{}", remote_name);
         let presign = self

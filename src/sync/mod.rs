@@ -45,8 +45,11 @@ pub enum EngineCommand {
     /// Windows: the session was unlocked.
     #[cfg(target_os = "windows")]
     SessionUnlocked,
-    /// The user signed in with Google
+    /// The user is signed in with Google. Also sent once at startup, so it must be harmless when
+    /// nothing changed.
     SignedIn,
+    /// The user chose to sign out: stop recording until they sign in again
+    SignedOut,
     /// Shutdown the engine
     Shutdown,
 }

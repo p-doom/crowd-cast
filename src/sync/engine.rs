@@ -1374,6 +1374,8 @@ fn watch_startup_capture(done: Arc<AtomicBool>) {
 enum PersistedRecordingState {
     Recording,
     Stopped,
+    /// Stopped by signing out. Unlike `Stopped`, the next sign-in resumes recording.
+    SignedOut,
 }
 
 fn recording_state_path() -> Option<PathBuf> {
@@ -1397,6 +1399,7 @@ fn read_recording_state() -> Option<PersistedRecordingState> {
     match content.trim() {
         "recording" | "paused" => Some(PersistedRecordingState::Recording),
         "stopped" => Some(PersistedRecordingState::Stopped),
+        "signed_out" => Some(PersistedRecordingState::SignedOut),
         _ => None,
     }
 }
@@ -1411,6 +1414,7 @@ fn write_recording_state(state: PersistedRecordingState) {
     let s = match state {
         PersistedRecordingState::Recording => "recording",
         PersistedRecordingState::Stopped => "stopped",
+        PersistedRecordingState::SignedOut => "signed_out",
     };
     if let Err(e) = std::fs::write(&path, s) {
         warn!("Failed to persist recording state: {}", e);
@@ -4346,6 +4350,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         match result {
                             Ok(()) => {
                                 info!("Successfully uploaded segment {}", chunk_id);
+                                crate::upload::refusal::record_accepted();
                                 remove_pending_upload(&chunk_id);
                             }
                             Err(e) => {
@@ -4354,6 +4359,16 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                     "Failed to upload segment {}: {:#} (attempt {}, retry queue: {})",
                                     chunk_id, e, attempt, retry_queue.len()
                                 );
+                                if let Some(refused) =
+                                    e.downcast_ref::<crate::upload::refusal::UploadRefused>()
+                                {
+                                    if crate::upload::refusal::record_refused(refused) {
+                                        let (title, text) = refused.notification();
+                                        crate::ui::notifications::show_upload_refused_notification(
+                                            title, text,
+                                        );
+                                    }
+                                }
                                 let mut delay = backoff_for_attempt(attempt);
                                 delay = delay.mul_f64(jitter_multiplier(&chunk_id, attempt));
                                 if delay > MAX_RETRY_BACKOFF {
@@ -4553,8 +4568,8 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     self.reset_segment_timer();
                 }
             }
-            PersistedRecordingState::Stopped => {
-                info!("Recording state: stopped (not auto-starting)");
+            PersistedRecordingState::Stopped | PersistedRecordingState::SignedOut => {
+                info!("Recording state: {:?} (not auto-starting)", desired_state);
             }
         }
 
@@ -4975,6 +4990,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                             }
                         }
                         EngineCommand::SignedIn => self.handle_signed_in().await,
+                        EngineCommand::SignedOut => self.handle_signed_out().await,
                         EngineCommand::Shutdown => {
                             info!("Shutdown command received");
                             #[cfg(target_os = "windows")]
@@ -5522,25 +5538,47 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         restart_process(); // spawns a replacement and exits; never returns
     }
 
-    /// The user signed in. If this is the sign-in a new install was waiting for, start recording
-    /// unless they pressed Stop.
+    /// The user is signed in. Start recording if it was waiting for that: a new install's first
+    /// sign-in, or the return after signing out. Never against the user's own Stop.
     async fn handle_signed_in(&mut self) {
-        if !self.waiting_for_first_sign_in {
-            return;
+        let was_waiting = std::mem::take(&mut self.waiting_for_first_sign_in);
+        if was_waiting {
+            info!("First sign-in done; recording is no longer held back");
+            if let Err(e) = self.config.clear_sign_in_required() {
+                // Harmless: the next launch finds the login and clears it again.
+                warn!("Failed to save that the first sign-in is done: {:#}", e);
+            }
         }
-        info!("First sign-in done; recording is no longer held back");
-        self.waiting_for_first_sign_in = false;
-        if let Err(e) = self.config.clear_sign_in_required() {
-            // Harmless: the next launch finds the login and clears it again.
-            warn!("Failed to save that the first sign-in is done: {:#}", e);
-        }
-        if self.desired_recording_state() == PersistedRecordingState::Recording {
+        let start = match self.desired_recording_state() {
+            PersistedRecordingState::SignedOut => {
+                info!("Signed in again; resuming the recording that signing out stopped");
+                write_recording_state(PersistedRecordingState::Recording);
+                true
+            }
+            PersistedRecordingState::Recording => was_waiting,
+            PersistedRecordingState::Stopped => false,
+        };
+        if start {
             if let Err(e) = self.start_recording().await {
                 error!("Failed to start recording after sign-in: {}", e);
             } else {
                 self.reset_segment_timer();
             }
         }
+    }
+
+    /// The user signed out on purpose: stop recording, because nothing would upload.
+    async fn handle_signed_out(&mut self) {
+        if self.desired_recording_state() != PersistedRecordingState::Recording {
+            return; // already stopped by the user; a later sign-in must not start it
+        }
+        info!("Signed out; recording stops until the next sign-in");
+        // Before the stop, which can hang and restart the process (PDOOM-1971).
+        write_recording_state(PersistedRecordingState::SignedOut);
+        if let Err(e) = self.stop_recording().await {
+            error!("Failed to stop recording after sign-out: {}", e);
+        }
+        self.reset_segment_timer();
     }
 
     /// Whether recording should be running: the state from the last run, or
