@@ -364,6 +364,7 @@ impl TrayApp {
 
         // Push initial display state (includes uploads_paused, auth, updater)
         self.refresh_display();
+        let mut restart_requested = false;
 
         loop {
             // Check for engine status updates (non-blocking)
@@ -393,9 +394,7 @@ impl TrayApp {
                 }
 
                 PlatformTrayPoll::RequestRestart => {
-                    self.platform_tray.prepare_for_restart();
-                    let _ = self.cmd_tx.try_send(EngineCommand::RestartProcess);
-                    break;
+                    restart_requested = true;
                 }
 
                 PlatformTrayPoll::Action(action) => match action {
@@ -456,6 +455,14 @@ impl TrayApp {
                         open_url(&bug_report_url());
                     }
                 },
+            }
+
+            // Not during a sign-in: a restart would kill it (PDOOM-2050). The request is only
+            // reported once and leaving this loop ends the process, so keep it until then.
+            if restart_requested && !crate::auth::sign_in_in_progress() {
+                self.platform_tray.prepare_for_restart();
+                let _ = self.cmd_tx.try_send(EngineCommand::RestartProcess);
+                break;
             }
 
             // Signed in, signed out, or Google rejected the saved login.
@@ -599,6 +606,7 @@ impl TrayApp {
 
         if self.auth_display.signed_in {
             info!("Signing out...");
+            crate::auth::AuthManager::delete_saved_login();
             std::thread::spawn(move || rt.block_on(async { auth.lock().await.logout() }));
             return;
         }

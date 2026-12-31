@@ -861,15 +861,20 @@ fn recent_restart_timestamps(body: &str, now: u64, drop_future: bool) -> Vec<u64
 /// Fails OPEN: on any file-I/O or path error the restart is allowed (a missing
 /// tray icon from an occasional extra restart is fine; being unable to restart
 /// at all is worse). Never panics.
+///
+/// Also refuses while a sign-in is running, because a restart would kill the listener waiting for
+/// Google's redirect (PDOOM-2050). A sign-in ends by itself after a few minutes, so this is only
+/// for callers that ask again; the others use [`restart_allowed_even_during_sign_in`]. Not logged:
+/// some callers ask every second.
 #[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
 fn restart_allowed_with_backoff() -> bool {
-    // A restart now would kill the listener waiting for Google's redirect (PDOOM-2050). Every
-    // caller retries, and a sign-in ends by itself after a few minutes. Not logged: some callers
-    // ask every second.
-    if crate::auth::sign_in_in_progress() {
-        return false;
-    }
+    !crate::auth::sign_in_in_progress() && restart_allowed_even_during_sign_in()
+}
 
+/// [`restart_allowed_with_backoff`] for callers that ask only once: without the restart,
+/// recording could stay broken, which is worse than a sign-in the user has to repeat.
+#[cfg(any(all(target_os = "macos", not(no_tray)), target_os = "windows"))]
+fn restart_allowed_even_during_sign_in() -> bool {
     let Some(path) = restart_history_path() else {
         return true; // fail open
     };
@@ -2377,6 +2382,9 @@ unintended app video."
             && !self.is_paused
             && desired_target.is_some()
             && !self.capture_enabled
+            // The switch waits for the sign-in to end (see `apply_pending_app_switch`). What is
+            // typed until then, maybe a password, belongs to no video.
+            && !(cfg!(target_os = "linux") && crate::auth::sign_in_in_progress())
     }
 
     fn buffer_transition_input_event(&mut self, target_app: &str, event: InputEvent) {
@@ -2998,8 +3006,19 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         scheduled_at: Instant::now() + Duration::from_secs(1),
                     });
                     #[cfg(all(target_os = "macos", not(no_tray)))]
-                    self.pause_for_dead_capture(app);
-                    self.update_capture_enabled(should_capture, target_app.as_deref());
+                    {
+                        self.pause_for_dead_capture(app);
+                        self.update_capture_enabled(should_capture, target_app.as_deref());
+                    }
+                    // Linux has no such pause. Treat the app like an untracked one instead, or
+                    // the video keeps showing the previous app.
+                    #[cfg(not(all(target_os = "macos", not(no_tray))))]
+                    {
+                        if let Err(e) = self.capture_ctx.switch_active_app_capture(None) {
+                            warn!("Failed to blank the capture during the sign-in: {}", e);
+                        }
+                        self.update_capture_enabled(false, None);
+                    }
                     return;
                 }
                 info!(
@@ -5409,7 +5428,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // which recovery uploads. If the restart backoff refuses, fall through to the graceful
         // path below, unchanged.
         #[cfg(target_os = "windows")]
-        if restart_allowed_with_backoff() {
+        if restart_allowed_even_during_sign_in() {
             info!(
                 "Resume after suspend: skipping OBS stop (frame backlog), restarting for a fresh context"
             );
@@ -6524,7 +6543,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // handler cannot restart-loop. macOS/Linux keep today's log-and-continue behaviour: the
         // display-change path is stable there, so we do not perturb it (Windows-only by request).
         #[cfg(target_os = "windows")]
-        if (!reset_ok || !recording_restored) && restart_allowed_with_backoff() {
+        if (!reset_ok || !recording_restored) && restart_allowed_even_during_sign_in() {
             error!(
                 "Display-change reinit failed to restore capture (reset_ok={reset_ok}, \
                  recording_restored={recording_restored}); restarting for a fresh OBS context \
