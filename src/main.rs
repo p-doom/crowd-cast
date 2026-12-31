@@ -754,7 +754,6 @@ fn main() -> Result<()> {
     // Sign-in prompt: once after setup, and now and then while a new install still waits for its
     // first sign-in. Not on every launch, because the app restarts itself often.
     if post_setup_run || (config.capture.sign_in_required && sign_in_reminder_due()) {
-        remember_sign_in_prompt();
         prompt_signin(&auth_manager, &runtime, config.capture.sign_in_required);
         // The prompt has had its one run; drop the carried marker so it never repeats.
         #[cfg(target_os = "windows")]
@@ -907,6 +906,9 @@ fn main() -> Result<()> {
     // the next launch (PDOOM-1448, part 3).
     crash::clear_run_marker();
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    ui::dialogs::dismiss_all();
+
     if intentional {
         info!("Intentional shutdown — exiting with code 0 (no restart)");
         std::process::exit(0);
@@ -949,7 +951,7 @@ fn sign_in_required_after_setup(first_setup: bool, signed_in: Option<bool>) -> b
     cfg!(any(target_os = "macos", target_os = "windows")) && first_setup && signed_in == Some(false)
 }
 
-/// When the sign-in prompt was last shown (the file's age).
+/// When the sign-in prompt was last answered (the file's age).
 fn sign_in_prompt_path() -> Option<std::path::PathBuf> {
     directories::ProjectDirs::from("dev", "crowd-cast", "agent")
         .map(|p| p.data_dir().join("sign_in_prompted"))
@@ -961,7 +963,7 @@ fn sign_in_reminder_due() -> bool {
     sign_in_prompt_path()
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
         // A time in the future (the clock was changed) counts as due.
-        .and_then(|shown| shown.elapsed().ok())
+        .and_then(|answered| answered.elapsed().ok())
         .map_or(true, |age| age >= REMIND_EVERY)
 }
 
@@ -970,7 +972,7 @@ fn remember_sign_in_prompt() {
         return;
     };
     if let Err(e) = std::fs::write(&path, "") {
-        warn!("Could not store when the sign-in prompt was shown: {}", e);
+        warn!("Could not store when the sign-in prompt was answered: {}", e);
     }
 }
 
@@ -1009,7 +1011,13 @@ fn prompt_signin(
             text,
             "Sign In",
             "Later",
-            move || ui::start_sign_in_unless_done(auth, runtime),
+            move |sign_in| {
+                // Only now: a restart closes an open question, which must then come back.
+                remember_sign_in_prompt();
+                if sign_in {
+                    ui::start_sign_in_unless_done(auth, runtime);
+                }
+            },
         );
     }
 

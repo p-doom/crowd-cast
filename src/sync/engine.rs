@@ -929,6 +929,7 @@ fn restart_macos_process() -> ! {
     unsafe {
         crate::ui::tray_ffi::tray_prepare_for_restart();
     }
+    crate::ui::dialogs::dismiss_all();
     std::thread::sleep(Duration::from_millis(250));
 
     let uid = unsafe { libc::getuid() };
