@@ -1,11 +1,15 @@
 //! The question that asks the user to sign in with Google, and when to repeat it.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 use tracing::warn;
 
 /// After "Later": twice a day while nothing records without the sign-in.
 const REMIND_EVERY: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// The last "Later" in this process, in case the file could not be written.
+static LATER: Mutex<Option<SystemTime>> = Mutex::new(None);
 
 /// Its age is the time since the user last answered "Later".
 fn later_path() -> Option<PathBuf> {
@@ -15,14 +19,17 @@ fn later_path() -> Option<PathBuf> {
 
 /// Whether to ask (again): the user did not answer "Later" within the last 12 hours.
 pub fn is_due() -> bool {
-    later_path().map_or(true, |p| is_due_at(&p))
+    let saved = later_path().and_then(|p| saved_later(&p));
+    is_over(saved) && is_over(*LATER.lock().unwrap())
 }
 
-fn is_due_at(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        // A time in the future (the clock was changed) counts as due.
+fn saved_later(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+fn is_over(later: Option<SystemTime>) -> bool {
+    later
+        // A time in the future (the clock was changed) counts as over.
         .and_then(|later| later.elapsed().ok())
         .map_or(true, |age| age >= REMIND_EVERY)
 }
@@ -30,6 +37,7 @@ fn is_due_at(path: &Path) -> bool {
 /// The user answered "Later".
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn remember_later() {
+    *LATER.lock().unwrap() = Some(SystemTime::now());
     let Some(path) = later_path() else {
         return;
     };
@@ -41,6 +49,7 @@ pub fn remember_later() {
 /// The user started a sign-in, so an earlier "Later" no longer counts: if a restart cuts the
 /// sign-in off, the next launch asks at once.
 pub fn forget_later() {
+    *LATER.lock().unwrap() = None;
     if let Some(path) = later_path() {
         forget_at(&path);
     }
@@ -97,20 +106,27 @@ mod tests {
     #[test]
     fn asks_12_hours_after_later_or_at_once_after_a_started_sign_in() {
         let path = std::env::temp_dir().join(format!("cc-later-{}", uuid::Uuid::new_v4()));
-        assert!(is_due_at(&path));
+        assert!(is_over(saved_later(&path)));
         let file = std::fs::File::create(&path).unwrap();
-        assert!(!is_due_at(&path));
-        file.set_modified(std::time::SystemTime::now() - REMIND_EVERY)
+        assert!(!is_over(saved_later(&path)));
+        file.set_modified(SystemTime::now() - REMIND_EVERY)
             .unwrap();
-        assert!(is_due_at(&path));
-        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        assert!(is_over(saved_later(&path)));
+        file.set_modified(SystemTime::now() + Duration::from_secs(3600))
             .unwrap();
-        assert!(is_due_at(&path));
+        assert!(is_over(saved_later(&path)));
 
-        file.set_modified(std::time::SystemTime::now()).unwrap();
-        assert!(!is_due_at(&path));
+        file.set_modified(SystemTime::now()).unwrap();
+        assert!(!is_over(saved_later(&path)));
         forget_at(&path);
-        assert!(is_due_at(&path));
+        assert!(is_over(saved_later(&path)));
         forget_at(&path); // nothing there is fine
+    }
+
+    #[test]
+    fn later_counts_even_if_it_could_not_be_saved() {
+        assert!(is_over(None));
+        assert!(!is_over(Some(SystemTime::now())));
+        assert!(is_over(Some(SystemTime::now() - REMIND_EVERY)));
     }
 }
