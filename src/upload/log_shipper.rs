@@ -92,12 +92,15 @@ impl LogShipper {
     /// One shipping pass: upload every log file whose size changed since its
     /// last successful upload. Best-effort — failures are logged and retried
     /// on the next pass (the recorded size stays stale until success).
-    pub async fn run_once(&self) {
+    ///
+    /// False if the server refused the account: the rest of the pass is skipped, and the caller
+    /// should wait longer. Not counted in `refusal`, whose warning is about recordings.
+    pub async fn run_once(&self) -> bool {
         let entries = match std::fs::read_dir(&self.log_dir) {
             Ok(entries) => entries,
             Err(e) => {
                 debug!("Log dir not readable, skipping log shipping: {}", e);
-                return;
+                return true;
             }
         };
 
@@ -146,6 +149,9 @@ impl LogShipper {
                 }
                 Err(e) => {
                     warn!("Log shipping failed for {}: {:#}", remote_name, e);
+                    if e.is::<super::refusal::UploadRefused>() {
+                        return false;
+                    }
                 }
             }
         }
@@ -167,6 +173,7 @@ impl LogShipper {
         if shipped > 0 {
             debug!("Shipped {} log file(s) to S3", shipped);
         }
+        true
     }
 }
 
