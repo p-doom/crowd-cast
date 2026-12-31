@@ -1543,25 +1543,61 @@ void wizard_open_notifications_settings(void) {
 // Two-button question (sign-in dialogs)
 // ============================================================================
 
+// The CFUserNotificationRefs on screen. Also the lock around them.
+static NSMutableArray *open_question_alerts(void) {
+    static NSMutableArray *alerts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        alerts = [[NSMutableArray alloc] init];
+    });
+    return alerts;
+}
+
 int show_question_alert(const char *title, const char *text, const char *primary,
                         const char *secondary) {
     // Not an NSAlert: that must run on the main thread and would stop the tray loop until it is
     // answered. The system shows this one, and only the calling thread waits.
     @autoreleasepool {
-        CFOptionFlags response = kCFUserNotificationCancelResponse;
-        SInt32 error = CFUserNotificationDisplayAlert(
-            0,  // no timeout
-            kCFUserNotificationNoteAlertLevel, NULL, NULL, NULL,
-            (__bridge CFStringRef)[NSString stringWithUTF8String:title],
-            (__bridge CFStringRef)[NSString stringWithUTF8String:text],
-            (__bridge CFStringRef)[NSString stringWithUTF8String:primary],
-            (__bridge CFStringRef)[NSString stringWithUTF8String:secondary],
-            NULL, &response);
-        if (error != 0) {
+        NSDictionary *content = @{
+            (__bridge NSString *)kCFUserNotificationAlertHeaderKey : @(title),
+            (__bridge NSString *)kCFUserNotificationAlertMessageKey : @(text),
+            (__bridge NSString *)kCFUserNotificationDefaultButtonTitleKey : @(primary),
+            (__bridge NSString *)kCFUserNotificationAlternateButtonTitleKey : @(secondary),
+        };
+        SInt32 error = 0;
+        CFUserNotificationRef alert = CFUserNotificationCreate(
+            NULL, 0,  // no timeout
+            kCFUserNotificationNoteAlertLevel, &error, (__bridge CFDictionaryRef)content);
+        if (alert == NULL || error != 0) {
             NSLog(@"[CrowdCast] Could not show a question: error %d", (int)error);
-            return 0;
+            if (alert != NULL) CFRelease(alert);
+            return -1;
         }
-        return (response & 0x3) == kCFUserNotificationDefaultResponse ? 1 : 0;
+        NSMutableArray *open = open_question_alerts();
+        @synchronized(open) {
+            [open addObject:(__bridge id)alert];
+        }
+        CFOptionFlags response = kCFUserNotificationCancelResponse;
+        SInt32 failed = CFUserNotificationReceiveResponse(alert, 0, &response);
+        @synchronized(open) {
+            [open removeObjectIdenticalTo:(__bridge id)alert];
+        }
+        CFRelease(alert);
+        if (failed != 0) return -1;
+        switch (response & 0x3) {
+            case kCFUserNotificationDefaultResponse: return 1;
+            case kCFUserNotificationAlternateResponse: return 0;
+            default: return -1;
+        }
+    }
+}
+
+void dismiss_question_alerts(void) {
+    NSMutableArray *open = open_question_alerts();
+    @synchronized(open) {
+        for (id alert in open) {
+            CFUserNotificationCancel((__bridge CFUserNotificationRef)alert);
+        }
     }
 }
 

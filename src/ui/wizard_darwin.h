@@ -117,9 +117,13 @@ void app_selection_free_result(AppSelectionResult *result);
 // ============================================================================
 
 // Show an alert with two buttons; `primary` is the default. Blocks the calling thread until it is
-// answered, so do not call it on the main thread. Returns 1 if the user chose `primary`.
+// answered, so do not call it on the main thread. Returns 1 if the user chose
+// `primary`, 0 for `secondary`, -1 if it was dismissed or could not be shown.
 int show_question_alert(const char *title, const char *text, const char *primary,
                         const char *secondary);
+
+// Dismiss every alert that show_question_alert still shows. Any thread.
+void dismiss_question_alerts(void);
 
 // ============================================================================
 // System Restart Alert (shown when SCK is broken at system level)
