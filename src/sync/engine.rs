@@ -1038,6 +1038,18 @@ where
 /// Windows output-stop sites, see [`obs_stop_watchdog`]).
 const OBS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Shortest time armed for a segment that is already full when recording resumes, so the output
+/// encodes some frames between the resume and the rotation's stop.
+const MIN_SEGMENT_TIME_LEFT: Duration = Duration::from_secs(1);
+
+/// Recording time a segment has left before it is rotated. `recorded` is what it already holds
+/// without pauses; `None` (OBS gave no frame time) falls back to the full duration.
+fn segment_time_left(duration: Duration, recorded: Option<Duration>) -> Duration {
+    duration
+        .saturating_sub(recorded.unwrap_or(Duration::ZERO))
+        .max(MIN_SEGMENT_TIME_LEFT)
+}
+
 /// Watchdog `(timeout, warn_after)` for the output-stop call sites (segment rotation and
 /// `stop_recording`). Windows: 15s with a warning at 5s. A Windows stop finishes only once the
 /// encoder has drained every frame queued before it, and a healthy stop's tail is close to the
@@ -1441,6 +1453,76 @@ struct PendingUploadEntry {
     video_path: Option<PathBuf>,
     input_path: PathBuf,
     buffered_at_epoch_s: u64,
+    /// Version that recorded the segment. Entries written before 1.0.10 have none.
+    #[serde(default = "last_version_without_note")]
+    recorder_version: String,
+}
+
+const RECORDER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Recorders up to this version stored no version with their waiting segments.
+fn last_version_without_note() -> String {
+    "1.0.9".to_string()
+}
+
+/// Since when the installed version runs here and which one ran before it. Tells which version
+/// recorded a finished segment that has no manifest entry: its events file is written when the
+/// segment ends, so a file older than `since_epoch_s` is from the previous version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct VersionNote {
+    version: String,
+    since_epoch_s: u64,
+    previous_version: String,
+}
+
+impl VersionNote {
+    /// The note for `version` running at `now_epoch_s`, given the note found on disk.
+    fn update(found: Option<Self>, version: &str, now_epoch_s: u64) -> Self {
+        match found {
+            Some(note) if note.version == version => note,
+            other => Self {
+                version: version.to_string(),
+                since_epoch_s: now_epoch_s,
+                previous_version: other
+                    .map(|note| note.version)
+                    .unwrap_or_else(last_version_without_note),
+            },
+        }
+    }
+
+    fn version_at(&self, epoch_s: u64) -> &str {
+        if epoch_s < self.since_epoch_s {
+            &self.previous_version
+        } else {
+            &self.version
+        }
+    }
+
+    /// Read the note, and write it anew on the first start of a version.
+    fn load() -> Self {
+        let path = directories::ProjectDirs::from("dev", "crowd-cast", "agent")
+            .map(|p| p.data_dir().join("recorder_version.json"));
+        let found: Option<Self> = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let now_epoch_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let note = Self::update(found.clone(), RECORDER_VERSION, now_epoch_s);
+        if found.as_ref() != Some(&note) {
+            if let (Some(path), Ok(json)) = (path, serde_json::to_string(&note)) {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(&path, json) {
+                    warn!("Failed to write the recorder version note: {}", e);
+                }
+            }
+        }
+        note
+    }
 }
 
 fn pending_uploads_path() -> Option<PathBuf> {
@@ -1593,6 +1675,7 @@ pub(crate) fn migrate_legacy_recordings_dir(legacy_dir: &Path, new_dir: &Path) {
 fn adopt_orphaned_segments(
     dir: &Path,
     known_chunk_ids: &HashSet<String>,
+    version_note: &VersionNote,
 ) -> Vec<PendingUploadEntry> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -1628,6 +1711,7 @@ fn adopt_orphaned_segments(
             video_path: video_path.exists().then_some(video_path),
             input_path,
             buffered_at_epoch_s,
+            recorder_version: version_note.version_at(buffered_at_epoch_s).to_string(),
         });
     }
     adopted.sort_by(|a, b| a.chunk_id.cmp(&b.chunk_id));
@@ -2235,11 +2319,20 @@ unintended app video."
         let _ = self.status_tx.send(status);
     }
 
+    /// Arm (or, when paused or not recording, disarm) the segment rotation timer.
+    ///
+    /// Also called on every resume. A resume keeps writing to the same file, so only the time the
+    /// segment has left is armed. Arming the full duration made each pause extend the segment by
+    /// up to another 5 minutes. The recorded time excludes pauses, and is about zero right after
+    /// a start, which arms the full duration.
     fn reset_segment_timer(&mut self) {
         if self.segment_duration_secs > 0 && self.current_session.is_some() && !self.is_paused {
             let duration = Duration::from_secs(self.segment_duration_secs);
+            let recorded = self
+                .current_recording_elapsed_us()
+                .map(Duration::from_micros);
             self.segment_timer = Some(tokio::time::interval_at(
-                Instant::now() + duration,
+                Instant::now() + segment_time_left(duration, recorded),
                 duration,
             ));
         } else {
@@ -2260,6 +2353,7 @@ unintended app video."
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
+                recorder_version: segment.chunk.recorder_version.clone(),
             });
             self.upload_buffer.push_back((Instant::now(), segment));
         }
@@ -4552,12 +4646,15 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         // Recover pending uploads from previous session
         if self.uploader.is_configured() {
             let mut pending = read_pending_uploads();
+            // Loaded on every start, not only when files are adopted: the first start of a
+            // version is what it records.
+            let version_note = VersionNote::load();
             // Only when uploads delete their files is "still on disk" a proxy for "not yet
             // uploaded"; with delete_after_upload off every finished segment would be
             // re-adopted and re-uploaded on each restart.
             let adopted = if HOLD_SEGMENTS_UNTIL_UPLOADED && self.delete_after_upload {
                 let known: HashSet<String> = pending.iter().map(|e| e.chunk_id.clone()).collect();
-                adopt_orphaned_segments(&self.output_dir, &known)
+                adopt_orphaned_segments(&self.output_dir, &known, &version_note)
             } else {
                 Vec::new()
             };
@@ -4618,6 +4715,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         events,
                         start_time_us,
                         end_time_us,
+                        recorder_version: entry.recorder_version.clone(),
                     };
 
                     let segment = CompletedSegment {
@@ -5191,6 +5289,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             video_path: video_path.clone(),
             start_time_us,
             end_time_us,
+            recorder_version: RECORDER_VERSION.to_string(),
         };
         let segment = CompletedSegment { chunk, input_path };
 
@@ -5454,6 +5553,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     video_path,
                     start_time_us,
                     end_time_us,
+                    recorder_version: RECORDER_VERSION.to_string(),
                 };
 
                 let segment = CompletedSegment { chunk, input_path };
@@ -5714,6 +5814,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         video_path,
                         start_time_us,
                         end_time_us,
+                        recorder_version: RECORDER_VERSION.to_string(),
                     };
 
                     let segment = CompletedSegment { chunk, input_path };
@@ -5760,6 +5861,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         video_path,
                         start_time_us,
                         end_time_us,
+                        recorder_version: RECORDER_VERSION.to_string(),
                     };
 
                     let segment = CompletedSegment { chunk, input_path };
@@ -6026,6 +6128,10 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         {
             show_recording_resumed_notification();
         }
+
+        // Here rather than only at the callers, so no resume path can leave the segment without
+        // a rotation timer (the timer is disarmed while paused).
+        self.reset_segment_timer();
 
         info!("Recording resumed");
     }
@@ -8034,6 +8140,7 @@ mod tests {
                 events: vec![],
                 start_time_us: 0,
                 end_time_us: 1000,
+                recorder_version: RECORDER_VERSION.to_string(),
             },
             input_path,
         }
@@ -8086,6 +8193,7 @@ mod tests {
                 video_path: None,
                 input_path: PathBuf::from(format!("{chunk_id}.json")),
                 buffered_at_epoch_s: 1,
+                recorder_version: RECORDER_VERSION.to_string(),
             })
             .collect();
         let chunk_ids = vec!["purge-1".to_string(), "purge-2".to_string()];
@@ -8118,7 +8226,8 @@ mod tests {
         touch("recording_cccc_seg0004.mp4");
         let known: HashSet<String> = ["cccc_seg0004".to_string()].into_iter().collect();
 
-        let adopted = adopt_orphaned_segments(&dir, &known);
+        let note = VersionNote::update(None, RECORDER_VERSION, 0);
+        let adopted = adopt_orphaned_segments(&dir, &known, &note);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(
@@ -8149,7 +8258,53 @@ mod tests {
     #[test]
     fn adopting_from_a_missing_directory_yields_nothing() {
         let dir = test_dir("adopt-missing").join("does-not-exist");
-        assert!(adopt_orphaned_segments(&dir, &HashSet::new()).is_empty());
+        let note = VersionNote::update(None, RECORDER_VERSION, 0);
+        assert!(adopt_orphaned_segments(&dir, &HashSet::new(), &note).is_empty());
+    }
+
+    #[test]
+    fn waiting_segment_of_1_0_9_keeps_that_version_after_the_update() {
+        // A manifest exactly as 1.0.9 wrote it: no version field.
+        let old = r#"[{"chunk_id":"aaaa_seg0001","session_id":"aaaa","video_path":null,
+            "input_path":"input_aaaa_seg0001.msgpack","buffered_at_epoch_s":1}]"#;
+        let entries: Vec<PendingUploadEntry> = serde_json::from_str(old).unwrap();
+        assert_eq!(entries[0].recorder_version, "1.0.9");
+        // Rewritten by this version (it rewrites the whole manifest), it still says 1.0.9.
+        let json = serde_json::to_string(&entries).unwrap();
+        let again: Vec<PendingUploadEntry> = serde_json::from_str(&json).unwrap();
+        assert_eq!(again, entries);
+    }
+
+    #[test]
+    fn version_note_changes_only_on_the_first_start_of_a_version() {
+        let first = VersionNote::update(None, "1.0.10", 1000);
+        assert_eq!(first.previous_version, "1.0.9");
+        assert_eq!(first.version_at(999), "1.0.9");
+        assert_eq!(first.version_at(1000), "1.0.10");
+        assert_eq!(VersionNote::update(Some(first.clone()), "1.0.10", 5000), first);
+        let next = VersionNote::update(Some(first), "1.0.11", 9000);
+        assert_eq!(next.version_at(8999), "1.0.10");
+        assert_eq!(next.version_at(9000), "1.0.11");
+    }
+
+    #[test]
+    fn orphaned_file_from_before_the_update_gets_the_old_version() {
+        let dir = test_dir("adopt-version");
+        std::fs::write(dir.join("input_aaaa_seg0001.msgpack"), b"x").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let adopt = |since| {
+            let note = VersionNote::update(None, "1.0.10", since);
+            adopt_orphaned_segments(&dir, &HashSet::new(), &note)[0]
+                .recorder_version
+                .clone()
+        };
+        let (updated_after, updated_before) = (adopt(now + 100), adopt(now - 100));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(updated_after, "1.0.9");
+        assert_eq!(updated_before, "1.0.10");
     }
 
     #[test]
@@ -8160,6 +8315,7 @@ mod tests {
             video_path: None,
             input_path: PathBuf::from("keep.json"),
             buffered_at_epoch_s: 1,
+            recorder_version: RECORDER_VERSION.to_string(),
         }];
         let original = entries.clone();
 
@@ -8224,6 +8380,53 @@ mod tests {
         assert_eq!(buffer.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod segment_time_left {
+        use super::super::{segment_time_left, MIN_SEGMENT_TIME_LEFT};
+        use std::time::Duration;
+
+        const FULL: Duration = Duration::from_secs(300);
+
+        #[test]
+        fn fresh_segment_gets_the_full_duration() {
+            assert_eq!(segment_time_left(FULL, Some(Duration::ZERO)), FULL);
+        }
+
+        #[test]
+        fn resume_gets_only_what_is_left() {
+            // Paused after 2:22 of recording: 2:38 left, not another 5:00.
+            assert_eq!(
+                segment_time_left(FULL, Some(Duration::from_secs(142))),
+                Duration::from_secs(158)
+            );
+        }
+
+        #[test]
+        fn many_pauses_still_add_up_to_one_duration() {
+            let mut recorded = Duration::ZERO;
+            for _ in 0..4 {
+                let stretch = Duration::from_secs(70);
+                assert!(stretch < segment_time_left(FULL, Some(recorded)));
+                recorded += stretch;
+            }
+            assert_eq!(recorded + segment_time_left(FULL, Some(recorded)), FULL);
+        }
+
+        #[test]
+        fn full_or_overfull_segment_rotates_almost_at_once() {
+            for secs in [299_500, 300_000, 4_000_000] {
+                assert_eq!(
+                    segment_time_left(FULL, Some(Duration::from_millis(secs))),
+                    MIN_SEGMENT_TIME_LEFT
+                );
+            }
+        }
+
+        #[test]
+        fn unknown_recorded_time_falls_back_to_the_full_duration() {
+            assert_eq!(segment_time_left(FULL, None), FULL);
+        }
     }
 
     // #146: the output-stop watchdog. Windows waits 15s and warns at 5s; every other platform

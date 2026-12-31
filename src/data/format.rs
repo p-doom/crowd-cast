@@ -112,6 +112,10 @@ pub struct CompletedChunk {
 
     /// End timestamp (microseconds)
     pub end_time_us: u64,
+
+    /// Version of the recorder that recorded the segment. After an update this is older than the
+    /// version of the program that uploads it.
+    pub recorder_version: String,
 }
 
 /// Buffer for collecting input events during capture
