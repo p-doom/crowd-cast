@@ -4993,7 +4993,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 .await;
                             }
                         }
-                        EngineCommand::SignedIn => self.handle_signed_in().await,
+                        EngineCommand::SignedIn { stored } => self.handle_signed_in(stored).await,
                         EngineCommand::Shutdown => {
                             info!("Shutdown command received");
                             #[cfg(target_os = "windows")]
@@ -5543,22 +5543,31 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
 
     /// The user signed in. If this is the sign-in a new install was waiting for, start recording
     /// unless they pressed Stop.
-    async fn handle_signed_in(&mut self) {
+    async fn handle_signed_in(&mut self, stored: bool) {
         if !self.waiting_for_first_sign_in {
             return;
         }
         info!("First sign-in done; recording is no longer held back");
         self.waiting_for_first_sign_in = false;
-        if let Err(e) = self.config.clear_sign_in_required() {
+        if !stored {
+            // Signed out again after a restart, so the next launch must still wait.
+            warn!("The login could not be saved; keeping the first sign-in required");
+        } else if let Err(e) = self.config.clear_sign_in_required() {
             // Harmless: the next launch finds the login and clears it again.
             warn!("Failed to save that the first sign-in is done: {:#}", e);
         }
         if self.desired_recording_state() == PersistedRecordingState::Recording {
             if let Err(e) = self.start_recording().await {
                 error!("Failed to start recording after sign-in: {}", e);
+                self.send_status_force(EngineStatus::Error(format!(
+                    "Failed to start recording: {}",
+                    e
+                )));
             } else {
                 self.reset_segment_timer();
             }
+        } else {
+            self.send_status_force(EngineStatus::Idle);
         }
     }
 

@@ -1545,27 +1545,24 @@ void wizard_open_notifications_settings(void) {
 
 int show_question_alert(const char *title, const char *text, const char *primary,
                         const char *secondary) {
-    // runModal spins its own modal run loop, so no dispatch is needed. Guard anyway: NSAlert
-    // off the main thread is invalid, so misuse counts as "no" instead of crashing.
-    if (![NSThread isMainThread]) {
-        NSLog(@"[CrowdCast] show_question_alert called off the main thread; skipping");
-        return 0;
+    // Not an NSAlert: that must run on the main thread and would stop the tray loop until it is
+    // answered. The system shows this one, and only the calling thread waits.
+    @autoreleasepool {
+        CFOptionFlags response = kCFUserNotificationCancelResponse;
+        SInt32 error = CFUserNotificationDisplayAlert(
+            0,  // no timeout
+            kCFUserNotificationNoteAlertLevel, NULL, NULL, NULL,
+            (__bridge CFStringRef)[NSString stringWithUTF8String:title],
+            (__bridge CFStringRef)[NSString stringWithUTF8String:text],
+            (__bridge CFStringRef)[NSString stringWithUTF8String:primary],
+            (__bridge CFStringRef)[NSString stringWithUTF8String:secondary],
+            NULL, &response);
+        if (error != 0) {
+            NSLog(@"[CrowdCast] Could not show a question: error %d", (int)error);
+            return 0;
+        }
+        return (response & 0x3) == kCFUserNotificationDefaultResponse ? 1 : 0;
     }
-
-    [NSApplication sharedApplication];  // ensure NSApp exists (idempotent)
-    [NSApp activateIgnoringOtherApps:YES];
-
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = [NSString stringWithUTF8String:title];
-    alert.informativeText = [NSString stringWithUTF8String:text];
-    alert.alertStyle = NSAlertStyleInformational;
-    [alert addButtonWithTitle:[NSString stringWithUTF8String:primary]];  // default (Return key)
-    [alert addButtonWithTitle:[NSString stringWithUTF8String:secondary]];
-
-    // Float above other windows -- the agent has no regular windows of its own.
-    alert.window.level = NSFloatingWindowLevel;
-
-    return ([alert runModal] == NSAlertFirstButtonReturn) ? 1 : 0;
 }
 
 // ============================================================================

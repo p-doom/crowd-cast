@@ -26,7 +26,7 @@ use crate::sync::{EngineCommand, EngineStatus};
 /// Read by `main.rs` after the tray loop exits to decide the process exit code.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Why the last sign-in failed, for the tray loop to show (dialogs need the main thread).
+/// Why the last sign-in failed, for the tray loop to show (it knows if recording waits for it).
 static SIGN_IN_FAILURE: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
 
 /// Sign in on a background thread, so the browser round trip never blocks the caller. The tray
@@ -43,6 +43,19 @@ pub fn start_sign_in(
             *SIGN_IN_FAILURE.lock().unwrap() = Some(e);
         }
     });
+}
+
+/// [`start_sign_in`] for a dialog that may have been open for a while: the user can have signed
+/// in, or started to, from the menu since.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn start_sign_in_unless_done(
+    auth: std::sync::Arc<tokio::sync::Mutex<crate::auth::AuthManager>>,
+    runtime: std::sync::Arc<tokio::runtime::Runtime>,
+) {
+    let signed_in = runtime.block_on(auth.lock()).is_authenticated();
+    if !signed_in && !crate::auth::sign_in_in_progress() {
+        start_sign_in(auth, runtime);
+    }
 }
 
 /// Check if the user explicitly quit via the tray menu.
@@ -181,6 +194,7 @@ fn compute_auth_display(
             account_text: String::new(),
             sign_action_text: "Sign in (not configured)".to_string(),
             signed_in: false,
+            stored: false,
         });
     };
     let mgr = auth.try_lock().ok()?;
@@ -189,6 +203,7 @@ fn compute_auth_display(
             account_text: format!("Signed in as {}", email),
             sign_action_text: "Sign out".to_string(),
             signed_in: true,
+            stored: mgr.is_stored(),
         },
         None => AuthDisplay::signed_out(),
     })
@@ -199,6 +214,8 @@ struct AuthDisplay {
     account_text: String,
     sign_action_text: String,
     signed_in: bool,
+    /// The login survives a restart.
+    stored: bool,
 }
 
 impl AuthDisplay {
@@ -207,6 +224,7 @@ impl AuthDisplay {
             account_text: String::new(),
             sign_action_text: "Sign in with Google".to_string(),
             signed_in: false,
+            stored: false,
         }
     }
 }
@@ -470,7 +488,8 @@ impl TrayApp {
                 self.update_auth_display();
                 self.refresh_display();
                 if self.auth_display.signed_in {
-                    if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedIn) {
+                    let stored = self.auth_display.stored;
+                    if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedIn { stored }) {
                         error!("Failed to tell the engine about the sign-in: {}", e);
                     }
                 }
@@ -633,10 +652,14 @@ impl TrayApp {
                     "Recordings only upload while you are signed in."
                 }
             );
-            if super::dialogs::ask("Google sign-in did not work", &text, "Try Again", "Later") {
-                if let (Some(auth), Some(rt)) = (self.auth.clone(), self.auth_runtime.clone()) {
-                    start_sign_in(auth, rt);
-                }
+            if let (Some(auth), Some(rt)) = (self.auth.clone(), self.auth_runtime.clone()) {
+                super::dialogs::ask_in_background(
+                    "Google sign-in did not work",
+                    text,
+                    "Try Again",
+                    "Later",
+                    move || start_sign_in_unless_done(auth, rt),
+                );
             }
         }
     }

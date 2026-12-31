@@ -46,7 +46,10 @@ pub enum EngineCommand {
     #[cfg(target_os = "windows")]
     SessionUnlocked,
     /// The user signed in with Google
-    SignedIn,
+    SignedIn {
+        /// Whether the login is saved and survives a restart
+        stored: bool,
+    },
     /// Shutdown the engine
     Shutdown,
 }

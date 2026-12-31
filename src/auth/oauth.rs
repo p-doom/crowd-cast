@@ -110,6 +110,8 @@ pub struct AuthState {
 pub struct AuthManager {
     /// Cached auth state (None if not logged in).
     state: Option<AuthState>,
+    /// Whether the login is on disk too, so that it survives a restart.
+    stored: bool,
     /// Google refused the saved login (revoked or expired for good); only a new sign-in helps.
     login_rejected: bool,
     /// Google OAuth client ID (compile-time).
@@ -153,6 +155,7 @@ impl AuthManager {
         }
 
         Self {
+            stored: state.is_some(),
             state,
             login_rejected: false,
             client_id: client_id.to_string(),
@@ -171,6 +174,11 @@ impl AuthManager {
     /// Whether the user is signed in with a login Google still accepts, as far as we know.
     pub fn is_authenticated(&self) -> bool {
         self.state.is_some() && !self.login_rejected
+    }
+
+    /// Whether the login survives a restart. False if it could not be written to disk.
+    pub fn is_stored(&self) -> bool {
+        self.stored
     }
 
     /// Get the user's email for display. None when signed out or when the login was rejected.
@@ -242,7 +250,9 @@ impl AuthManager {
     /// Use `state` from now on, and store it. A failed write is not fatal: the login works until
     /// the process ends, which beats uploading nothing.
     fn set_state(&mut self, state: AuthState) {
-        if let Err(e) = self.save(&state) {
+        let saved = self.save(&state);
+        self.stored = saved.is_ok();
+        if let Err(e) = saved {
             warn!(
                 "Could not store the login, it will be lost on restart: {:#}",
                 e
@@ -315,6 +325,7 @@ impl AuthManager {
             delete_login_files(path);
         }
         self.state = None;
+        self.stored = false;
         self.login_rejected = false;
         mark_auth_changed();
         info!("Logged out");
@@ -1084,8 +1095,10 @@ mod tests {
         let mut mgr = dir.manager(&fake_google("200 OK", body).await);
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         mgr.state.as_mut().unwrap().token_expiry = "not a date".to_string();
+        assert!(mgr.is_stored());
         mgr.path = Some(dir.0.join("missing-file").join("\0"));
         assert!(mgr.get_valid_token().await.is_some());
+        assert!(!mgr.is_stored());
     }
 
     #[test]
