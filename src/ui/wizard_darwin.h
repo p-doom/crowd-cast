@@ -113,13 +113,17 @@ void show_app_selection_panel(
 void app_selection_free_result(AppSelectionResult *result);
 
 // ============================================================================
-// Post-Setup Sign-In Prompt (shown once, right after the wizard completes)
+// Two-button question (sign-in dialogs)
 // ============================================================================
 
-// Show a modal alert offering Google sign-in. Must be called on the main
-// thread (before the tray run loop starts); blocks until dismissed.
-// Returns: 1 if the user chose "Sign In", 0 for "Skip for Now".
-int show_post_setup_signin_prompt(void);
+// Show an alert with two buttons; `primary` is the default. Blocks the calling thread until it is
+// answered, so do not call it on the main thread. Returns 1 if the user chose
+// `primary`, 0 for `secondary`, -1 if it was dismissed or could not be shown.
+int show_question_alert(const char *title, const char *text, const char *primary,
+                        const char *secondary);
+
+// Dismiss every alert that show_question_alert still shows. Any thread.
+void dismiss_question_alerts(void);
 
 // ============================================================================
 // System Restart Alert (shown when SCK is broken at system level)

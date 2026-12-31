@@ -45,6 +45,11 @@ pub enum EngineCommand {
     /// Windows: the session was unlocked.
     #[cfg(target_os = "windows")]
     SessionUnlocked,
+    /// The user signed in with Google
+    SignedIn {
+        /// Whether the login is saved and survives a restart
+        stored: bool,
+    },
     /// Shutdown the engine
     Shutdown,
 }
@@ -63,6 +68,8 @@ pub enum EngineStatus {
     Paused,
     /// Recording is active but sources are not working
     RecordingBlocked,
+    /// Recording waits for the first Google sign-in
+    SignInRequired,
     /// Waiting for libobs to be ready
     WaitingForOBS,
     /// Engine is uploading a chunk

@@ -1540,36 +1540,65 @@ void wizard_open_notifications_settings(void) {
 }
 
 // ============================================================================
-// Post-Setup Sign-In Prompt
+// Two-button question (sign-in dialogs)
 // ============================================================================
 
-int show_post_setup_signin_prompt(void) {
-    // Called from Rust on the main thread before the tray run loop starts;
-    // runModal spins its own modal run loop, so no dispatch is needed. Guard
-    // anyway: NSAlert off the main thread is invalid, so misuse quietly counts
-    // as "skip" instead of crashing.
-    if (![NSThread isMainThread]) {
-        NSLog(@"[CrowdCast] show_post_setup_signin_prompt called off the main thread; skipping");
-        return 0;
+// The CFUserNotificationRefs on screen. Also the lock around them.
+static NSMutableArray *open_question_alerts(void) {
+    static NSMutableArray *alerts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        alerts = [[NSMutableArray alloc] init];
+    });
+    return alerts;
+}
+
+int show_question_alert(const char *title, const char *text, const char *primary,
+                        const char *secondary) {
+    // Not an NSAlert: that must run on the main thread and would stop the tray loop until it is
+    // answered. The system shows this one, and only the calling thread waits.
+    @autoreleasepool {
+        NSDictionary *content = @{
+            (__bridge NSString *)kCFUserNotificationAlertHeaderKey : @(title),
+            (__bridge NSString *)kCFUserNotificationAlertMessageKey : @(text),
+            (__bridge NSString *)kCFUserNotificationDefaultButtonTitleKey : @(primary),
+            (__bridge NSString *)kCFUserNotificationAlternateButtonTitleKey : @(secondary),
+        };
+        SInt32 error = 0;
+        CFUserNotificationRef alert = CFUserNotificationCreate(
+            NULL, 0,  // no timeout
+            kCFUserNotificationNoteAlertLevel, &error, (__bridge CFDictionaryRef)content);
+        if (alert == NULL || error != 0) {
+            NSLog(@"[CrowdCast] Could not show a question: error %d", (int)error);
+            if (alert != NULL) CFRelease(alert);
+            return -1;
+        }
+        NSMutableArray *open = open_question_alerts();
+        @synchronized(open) {
+            [open addObject:(__bridge id)alert];
+        }
+        CFOptionFlags response = kCFUserNotificationCancelResponse;
+        SInt32 failed = CFUserNotificationReceiveResponse(alert, 0, &response);
+        @synchronized(open) {
+            [open removeObjectIdenticalTo:(__bridge id)alert];
+        }
+        CFRelease(alert);
+        if (failed != 0) return -1;
+        switch (response & 0x3) {
+            case kCFUserNotificationDefaultResponse: return 1;
+            case kCFUserNotificationAlternateResponse: return 0;
+            default: return -1;
+        }
     }
+}
 
-    [NSApplication sharedApplication];  // ensure NSApp exists (idempotent)
-    [NSApp activateIgnoringOtherApps:YES];
-
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Sign in to CrowdCast";
-    alert.informativeText =
-        @"Sign in with your Google account so your contributions are credited "
-         "to you. Or continue anonymously: your recordings stay linked to a "
-         "random ID only. You can sign in later from the menu-bar icon.";
-    alert.alertStyle = NSAlertStyleInformational;
-    [alert addButtonWithTitle:@"Sign In"];  // first button = default (Return key)
-    [alert addButtonWithTitle:@"Continue Anonymously"];
-
-    // Float above other windows -- the agent has no regular windows of its own.
-    alert.window.level = NSFloatingWindowLevel;
-
-    return ([alert runModal] == NSAlertFirstButtonReturn) ? 1 : 0;
+void dismiss_question_alerts(void) {
+    NSMutableArray *open = open_question_alerts();
+    @synchronized(open) {
+        for (id alert in open) {
+            CFUserNotificationCancel((__bridge CFUserNotificationRef)alert);
+        }
+    }
 }
 
 // ============================================================================

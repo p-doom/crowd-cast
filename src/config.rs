@@ -52,6 +52,12 @@ pub struct CaptureConfig {
     #[serde(default)]
     pub setup_completed: bool,
 
+    /// Recording waits for the first Google sign-in. Set when a first-time setup finishes and
+    /// cleared by that sign-in, so installs from before this setting are never held back, and
+    /// neither is someone whose login breaks later.
+    #[serde(default)]
+    pub sign_in_required: bool,
+
     /// Whether the app should be configured to start automatically at OS login.
     #[serde(default)]
     pub start_on_login: bool,
@@ -280,6 +286,7 @@ impl Default for CaptureConfig {
             capture_all: false,
             poll_interval_ms: default_poll_interval(),
             setup_completed: false,
+            sign_in_required: false,
             start_on_login: false,
             idle_timeout_secs: default_idle_timeout_secs(),
             pause_uploads_on_idle: true,
@@ -540,6 +547,15 @@ impl Config {
         }
     }
 
+    /// The first sign-in happened: recording no longer waits for it. Edits the file on disk
+    /// rather than saving `self`, which may be older than what the settings panel wrote.
+    pub fn clear_sign_in_required(&mut self) -> Result<()> {
+        self.capture.sign_in_required = false;
+        let mut on_disk = Self::load()?;
+        on_disk.capture.sign_in_required = false;
+        on_disk.save()
+    }
+
     /// Mark setup as completed and save
     pub fn complete_setup(&mut self) -> Result<()> {
         self.capture.setup_completed = true;
@@ -576,6 +592,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configs_from_before_sign_in_required_do_not_wait() {
+        let old: Config = toml::from_str("[capture]\nsetup_completed = true\n").unwrap();
+        assert!(!old.capture.sign_in_required);
+        let mut new = Config::default();
+        new.capture.sign_in_required = true;
+        let saved = toml::to_string_pretty(&new).unwrap();
+        let loaded: Config = toml::from_str(&saved).unwrap();
+        assert!(loaded.capture.sign_in_required);
+    }
 
     #[test]
     fn agent_never_captures_itself() {
