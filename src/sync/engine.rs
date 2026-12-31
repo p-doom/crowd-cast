@@ -4424,12 +4424,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 if let Some(refused) =
                                     e.downcast_ref::<crate::upload::refusal::UploadRefused>()
                                 {
-                                    error!(
-                                        "Segment {} not accepted, asking again in {} min: {}",
-                                        chunk_id,
-                                        crate::upload::refusal::ASK_AGAIN_SECS / 60,
-                                        refused
-                                    );
+                                    error!("Segment {} not accepted: {}", chunk_id, refused);
                                     if crate::upload::refusal::record_refused(refused) {
                                         let (title, text) = refused.notification();
                                         crate::ui::notifications::show_message_notification(

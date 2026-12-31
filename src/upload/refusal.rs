@@ -20,6 +20,11 @@ const WARN_EVERY_SECS: i64 = 12 * 60 * 60;
 /// The answer is about the account, so the other recordings would get the same one.
 pub const ASK_AGAIN_SECS: i64 = 15 * 60;
 
+/// If a login was sent but not accepted, the next request gets a new token from Google. That often
+/// helps (the clock was changed, the server could not check the token for a moment), so the first
+/// time ask again this soon.
+const NEW_TOKEN_RETRY_SECS: i64 = 30;
+
 /// Not tried: the server refuses this account and it is not time to ask again.
 #[derive(Debug)]
 pub struct UploadsHeld;
@@ -94,6 +99,21 @@ struct Episode {
     /// Stored so that an app that keeps restarting does not ask again every time.
     #[serde(default)]
     last_refused: i64,
+    /// When the one early try with a new token is due or was made, see [`NEW_TOKEN_RETRY_SECS`].
+    #[serde(default)]
+    new_token_retry_at: Option<i64>,
+}
+
+impl Episode {
+    /// When to ask again after the refusal at `last_refused`.
+    fn ask_again_at(&self) -> i64 {
+        match self.new_token_retry_at {
+            // Not made yet. Other requests that were already on their way with the old token are
+            // refused too, and must not cancel it.
+            Some(at) if self.last_refused < at => at,
+            _ => self.last_refused + ASK_AGAIN_SECS,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -116,7 +136,7 @@ impl Tracker {
             .and_then(|s| serde_json::from_str(&s).ok());
         Self {
             path,
-            ask_again_at: episode.as_ref().map(|e| e.last_refused + ASK_AGAIN_SECS),
+            ask_again_at: episode.as_ref().map(Episode::ask_again_at),
             episode,
             ..Self::default()
         }
@@ -148,13 +168,18 @@ impl Tracker {
         if refusal.sign_in != self.sign_in {
             return false; // sent before the user signed in again
         }
-        self.ask_again_at = Some(now + ASK_AGAIN_SECS);
         let episode = self.episode.get_or_insert(Episode {
             since: now,
             last_warned: None,
             last_refused: now,
+            new_token_retry_at: None,
         });
         episode.last_refused = now;
+        // Once per series of refusals, or a device that is always refused would ask twice as often.
+        if refusal.is_signed_out() && refusal.had_token && episode.new_token_retry_at.is_none() {
+            episode.new_token_retry_at = Some(now + NEW_TOKEN_RETRY_SECS);
+        }
+        self.ask_again_at = Some(episode.ask_again_at());
         let due = match episode.last_warned {
             // abs(): a clock that was wrong and got corrected must not silence this for long.
             Some(last) => (now - last).abs() >= WARN_EVERY_SECS,
@@ -384,6 +409,46 @@ mod tests {
         // A late refusal of the previous login holds nothing back.
         t.refused(T0, &refusal("sign_in_required"));
         assert!(t.may_try(T0) && t.may_try(T0));
+    }
+
+    #[test]
+    fn a_refused_token_gets_one_early_retry_per_series() {
+        let path = std::env::temp_dir().join(format!("cc-refused-{}", uuid::Uuid::new_v4()));
+        let mut r = refusal("sign_in_required");
+        r.had_token = true;
+        let mut t = Tracker::load(Some(path.clone()));
+        t.refused(T0, &r);
+        // Another request that was on its way with the same token.
+        t.refused(T0 + 2, &r);
+        assert!(!t.may_try(T0 + 29));
+        assert!(Tracker::load(Some(path.clone())).may_try(T0 + 30));
+        assert!(t.may_try(T0 + 30));
+        assert!(!t.may_try(T0 + 31));
+        // The new token is refused too: from now on the normal interval, also after a restart.
+        t.refused(T0 + 31, &r);
+        assert!(!t.may_try(T0 + 31 + ASK_AGAIN_SECS - 1));
+        assert!(!Tracker::load(Some(path.clone())).may_try(T0 + 100));
+        assert!(t.may_try(T0 + 31 + ASK_AGAIN_SECS));
+        t.refused(T0 + 31 + ASK_AGAIN_SECS, &r);
+        assert!(!t.may_try(T0 + 100 + ASK_AGAIN_SECS));
+        // After an accepted upload a new series starts.
+        t.accepted();
+        t.refused(T0 + HOUR, &r);
+        assert!(t.may_try(T0 + HOUR + 30));
+
+        // No new token can help an account that is not accepted, or without a login.
+        for (reason, had_token) in [("not_accepted", true), ("sign_in_required", false)] {
+            let mut t = Tracker::default();
+            t.refused(
+                T0,
+                &UploadRefused {
+                    had_token,
+                    ..refusal(reason)
+                },
+            );
+            assert!(!t.may_try(T0 + 30));
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
