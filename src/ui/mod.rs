@@ -13,6 +13,7 @@ pub mod notifications;
 #[cfg(target_os = "linux")]
 pub mod notify_linux;
 mod platform_tray;
+pub mod sign_in_prompt;
 mod tray;
 pub mod tray_ffi;
 #[cfg(target_os = "linux")]

@@ -3,6 +3,14 @@
 use std::sync::Mutex;
 use tracing::info;
 
+/// The titles of the questions on screen.
+static OPEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Whether any question is on screen.
+pub fn any_open() -> bool {
+    !OPEN.lock().unwrap().is_empty()
+}
+
 /// Ask a question and pass on the answer: true if the user chose `primary`. Runs on its own
 /// thread: the tray loop handles unlocks and updates, and must not wait for an answer that may
 /// take hours. A question that is already open is not asked twice.
@@ -13,7 +21,6 @@ pub fn ask_in_background(
     secondary: &'static str,
     on_answer: impl FnOnce(bool) + Send + 'static,
 ) {
-    static OPEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     {
         let mut open = OPEN.lock().unwrap();
         if open.contains(&title) {

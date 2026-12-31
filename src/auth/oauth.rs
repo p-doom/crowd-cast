@@ -20,9 +20,9 @@ use tracing::{debug, info, warn};
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
-/// How long a sign-in waits for the browser before it gives up. Long enough for a password and
-/// a second factor; short enough that a closed tab does not leave the sign-in pending all day.
-const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long a sign-in waits for the browser before it gives up. Long enough to reset a password
+/// or find the phone for a second factor. Restarts and updates wait that long too, so not longer.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Bound on each request to Google, so a dead connection cannot hold the auth lock forever.
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -169,6 +169,20 @@ impl AuthManager {
     fn auth_path() -> Option<PathBuf> {
         directories::ProjectDirs::from("dev", "crowd-cast", "agent")
             .map(|p| p.data_dir().join("auth.json"))
+    }
+
+    /// Drop a login that a sign-out could not delete, for example because a virus scanner held the
+    /// file. Otherwise the next start would be signed in, and record, against the user's wish.
+    /// A login newer than the sign-out is a new sign-in and stays.
+    pub fn drop_login_from_before(&mut self, signed_out_at: std::time::SystemTime) {
+        let saved_at = self
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        if saved_at.is_some_and(|saved_at| saved_at < signed_out_at) {
+            warn!("Found a login from before the last sign-out; deleting it");
+            self.logout();
+        }
     }
 
     /// Whether the user is signed in with a login Google still accepts, as far as we know.
@@ -433,14 +447,11 @@ fn expiry_after(expires_in_secs: u64) -> String {
 
 /// Google's answers when a saved login will never work again: revoked or expired, or damaged
 /// (older versions stored an empty refresh token if Google sent none). Anything else (a 5xx, a
-/// captive portal, a rate limit) may pass, so it must not count as signed out.
+/// captive portal, a rate limit) may pass, so it must not count as signed out. That includes
+/// `invalid_client` and `unauthorized_client`: they are about our Google setup, and once that is
+/// repaired every saved login works again.
 fn is_permanent_rejection(body: &str) -> bool {
-    const PERMANENT: [&str; 4] = [
-        "invalid_grant",
-        "invalid_request",
-        "invalid_client",
-        "unauthorized_client",
-    ];
+    const PERMANENT: [&str; 2] = ["invalid_grant", "invalid_request"];
     serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
         v.get("error")
             .and_then(|e| e.as_str())
@@ -1056,6 +1067,21 @@ mod tests {
     }
 
     #[test]
+    fn a_login_left_over_from_a_sign_out_is_dropped() {
+        let dir = TempAuth::new();
+        let mut mgr = dir.manager("unused");
+        mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
+        let saved_at = std::fs::metadata(dir.path()).unwrap().modified().unwrap();
+        let second = Duration::from_secs(1);
+        // Signed in again after the sign-out, and restarted before the engine heard of it.
+        mgr.drop_login_from_before(saved_at - second);
+        assert!(mgr.is_authenticated());
+        mgr.drop_login_from_before(saved_at + second);
+        assert!(!mgr.is_authenticated());
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
     fn a_failed_write_leaves_no_copy_of_the_login() {
         let dir = TempAuth::new();
         std::fs::create_dir_all(dir.path().join("in-the-way")).unwrap();
@@ -1068,6 +1094,8 @@ mod tests {
         assert!(is_permanent_rejection(r#"{"error":"invalid_grant"}"#));
         assert!(is_permanent_rejection(r#"{"error":"invalid_request"}"#));
         assert!(!is_permanent_rejection(r#"{"error":"internal_failure"}"#));
+        assert!(!is_permanent_rejection(r#"{"error":"invalid_client"}"#));
+        assert!(!is_permanent_rejection(r#"{"error":"unauthorized_client"}"#));
         assert!(!is_permanent_rejection("<html>portal</html>"));
     }
 

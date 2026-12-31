@@ -752,12 +752,10 @@ fn main() -> Result<()> {
     });
 
     // Sign-in prompt: once after setup, and now and then while a new install still waits for its
-    // first sign-in. Not on every launch, because the app restarts itself often.
-    if post_setup_run || (config.capture.sign_in_required && sign_in_reminder_due()) {
+    // first sign-in. Not on every launch, because the app restarts itself often. The tray loop
+    // repeats it while the app keeps running.
+    if post_setup_run || (config.capture.sign_in_required && ui::sign_in_prompt::is_due()) {
         prompt_signin(&auth_manager, &runtime, config.capture.sign_in_required);
-        // The prompt has had its one run; drop the carried marker so it never repeats.
-        #[cfg(target_os = "windows")]
-        post_setup_marker::clear();
     }
 
     // Linux: listen for resume-from-suspend via logind and restart the recording fresh, so a
@@ -854,6 +852,7 @@ fn main() -> Result<()> {
             tray_status_rx,
             auth_manager.clone(),
             Some(runtime.clone()),
+            config.capture.sign_in_required,
         ) {
             Ok(tray) => {
                 if let Err(e) = tray.run() {
@@ -940,7 +939,11 @@ fn reconcile_start_on_login(config: &mut Config) {
 fn new_auth_manager() -> Option<auth::AuthManager> {
     let client_id = option_env!("CROWD_CAST_GOOGLE_CLIENT_ID")?;
     let client_secret = option_env!("CROWD_CAST_GOOGLE_CLIENT_SECRET").unwrap_or("");
-    Some(auth::AuthManager::new(client_id, client_secret))
+    let mut mgr = auth::AuthManager::new(client_id, client_secret);
+    if let Some(at) = sync::signed_out_at() {
+        mgr.drop_login_from_before(at);
+    }
+    Some(mgr)
 }
 
 /// Whether recording must wait for a sign-in after setup. Only for a first-time setup: the
@@ -951,75 +954,31 @@ fn sign_in_required_after_setup(first_setup: bool, signed_in: Option<bool>) -> b
     cfg!(any(target_os = "macos", target_os = "windows")) && first_setup && signed_in == Some(false)
 }
 
-/// When the sign-in prompt was last answered (the file's age).
-fn sign_in_prompt_path() -> Option<std::path::PathBuf> {
-    directories::ProjectDirs::from("dev", "crowd-cast", "agent")
-        .map(|p| p.data_dir().join("sign_in_prompted"))
-}
-
-/// Whether to ask again: twice a day while nothing records without the sign-in.
-fn sign_in_reminder_due() -> bool {
-    const REMIND_EVERY: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
-    sign_in_prompt_path()
-        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
-        // A time in the future (the clock was changed) counts as due.
-        .and_then(|answered| answered.elapsed().ok())
-        .map_or(true, |age| age >= REMIND_EVERY)
-}
-
-fn remember_sign_in_prompt() {
-    let Some(path) = sign_in_prompt_path() else {
-        return;
-    };
-    if let Err(e) = std::fs::write(&path, "") {
-        warn!("Could not store when the sign-in prompt was answered: {}", e);
-    }
-}
-
-/// Ask the user to sign in with Google.
-///
-/// "Later" is always possible, so nobody is stuck in a dialog when their sign-in fails. If
-/// `required`, nothing records until they sign in; the tray says so.
+/// Ask the user to sign in with Google (see `ui::sign_in_prompt`).
 fn prompt_signin(
     auth_manager: &Option<Arc<tokio::sync::Mutex<auth::AuthManager>>>,
     runtime: &Arc<tokio::runtime::Runtime>,
     required: bool,
 ) {
+    // Whatever happens next launch: the prompt after setup has had its one run.
+    let clear_marker = || {
+        #[cfg(target_os = "windows")]
+        post_setup_marker::clear();
+    };
     let Some(auth) = auth_manager else {
         info!("Sign-in prompt skipped: Google OAuth not configured in this build");
+        clear_marker();
         return;
     };
 
     if runtime.block_on(auth.lock()).is_authenticated() {
+        clear_marker();
         return;
     }
 
+    // Cleared by the answer: a restart closes an open question, which must then come back.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let text = format!(
-            "Use the Google account linked to your participation. Your recordings only upload \
-             while you are signed in.\n\n{}",
-            if required {
-                "crowd-cast starts recording once you are signed in."
-            } else {
-                "You can also sign in later from the crowd-cast icon."
-            }
-        );
-        let (auth, runtime) = (auth.clone(), runtime.clone());
-        ui::dialogs::ask_in_background(
-            "Sign in to crowd-cast",
-            text,
-            "Sign In",
-            "Later",
-            move |sign_in| {
-                // Only now: a restart closes an open question, which must then come back.
-                remember_sign_in_prompt();
-                if sign_in {
-                    ui::start_sign_in_unless_done(auth, runtime);
-                }
-            },
-        );
-    }
+    ui::sign_in_prompt::ask(auth.clone(), runtime.clone(), required, clear_marker);
 
     // The agent process must never initialize GTK (it owns libobs, whose Wayland path runs a
     // GLib loop -- the same reason the wizard and Settings run in child processes), so Linux
@@ -1035,7 +994,7 @@ fn prompt_signin(
 /// downloads OBS, and on Windows that download ends the process and the bootstrapper's
 /// updater script relaunches the agent with a fresh environment, dropping the env
 /// marker before the sign-in prompt is reached (#189). The marker file survives that
-/// relaunch and is removed once the prompt has run.
+/// relaunch and is removed once the prompt was answered.
 #[cfg(target_os = "windows")]
 mod post_setup_marker {
     use std::path::{Path, PathBuf};

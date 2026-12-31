@@ -1410,6 +1410,32 @@ fn read_recording_state() -> Option<PersistedRecordingState> {
     }
 }
 
+/// When the user signed out, if recording is still stopped because of that.
+pub fn signed_out_at() -> Option<std::time::SystemTime> {
+    if read_recording_state() != Some(PersistedRecordingState::SignedOut) {
+        return None;
+    }
+    std::fs::metadata(recording_state_path()?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// Whether a sign-in starts recording. `waited`: it was held back for a first sign-in.
+/// `stopped_by_sign_out`: stopped by a sign-out in this process, which counts even if that could
+/// not be saved. Never against the user's own Stop.
+fn sign_in_starts_recording(
+    saved: PersistedRecordingState,
+    waited: bool,
+    stopped_by_sign_out: bool,
+) -> bool {
+    match saved {
+        PersistedRecordingState::SignedOut => true,
+        PersistedRecordingState::Recording => waited || stopped_by_sign_out,
+        PersistedRecordingState::Stopped => stopped_by_sign_out,
+    }
+}
+
 fn write_recording_state(state: PersistedRecordingState) {
     let Some(path) = recording_state_path() else {
         return;
@@ -1875,6 +1901,9 @@ pub struct SyncEngine {
     capture_dead_paused: bool,
     /// A new install that has not signed in yet: `start_recording` does nothing but say so.
     waiting_for_first_sign_in: bool,
+    /// Signing out stopped the recording; see `PersistedRecordingState::SignedOut`. Kept here
+    /// too, because saving the state can fail (a full disk).
+    stopped_by_sign_out: bool,
     /// Idle timeout duration (cached from config, Duration::ZERO means disabled)
     idle_timeout: Duration,
     /// Whether to pause uploads during idle
@@ -2148,6 +2177,7 @@ unintended app video."
             last_lock_check: Instant::now(),
             capture_dead_paused: false,
             waiting_for_first_sign_in,
+            stopped_by_sign_out: false,
             idle_timeout,
             pause_uploads_on_idle,
             last_status_kind: None,
@@ -4383,7 +4413,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 {
                                     if crate::upload::refusal::record_refused(refused) {
                                         let (title, text) = refused.notification();
-                                        crate::ui::notifications::show_upload_refused_notification(
+                                        crate::ui::notifications::show_message_notification(
                                             title, text,
                                         );
                                     }
@@ -4772,6 +4802,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                             // the participant's Stop did nothing (PDOOM-1971).
                             #[cfg(target_os = "windows")]
                             write_recording_state(PersistedRecordingState::Stopped);
+                            self.stopped_by_sign_out = false; // their own Stop counts now
                             self.stop_recording().await?;
                             write_recording_state(PersistedRecordingState::Stopped);
                             self.reset_segment_timer();
@@ -5574,15 +5605,13 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                 warn!("Failed to save that the first sign-in is done: {:#}", e);
             }
         }
-        let start = match self.desired_recording_state() {
-            PersistedRecordingState::SignedOut => {
-                info!("Signed in again; resuming the recording that signing out stopped");
-                write_recording_state(PersistedRecordingState::Recording);
-                true
-            }
-            PersistedRecordingState::Recording => was_waiting,
-            PersistedRecordingState::Stopped => false,
-        };
+        let stopped_by_sign_out = std::mem::take(&mut self.stopped_by_sign_out);
+        let saved = self.desired_recording_state();
+        let start = sign_in_starts_recording(saved, was_waiting, stopped_by_sign_out);
+        if start && !was_waiting {
+            info!("Signed in again; resuming the recording that signing out stopped");
+            write_recording_state(PersistedRecordingState::Recording);
+        }
         if start {
             if let Err(e) = self.start_recording().await {
                 error!("Failed to start recording after sign-in: {}", e);
@@ -5606,6 +5635,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         info!("Signed out; recording stops until the next sign-in");
         // Before the stop, which can hang and restart the process (PDOOM-1971).
         write_recording_state(PersistedRecordingState::SignedOut);
+        self.stopped_by_sign_out = true;
         if let Err(e) = self.stop_recording().await {
             error!("Failed to stop recording after sign-out: {}", e);
         }
@@ -6987,6 +7017,20 @@ pub fn create_engine_channels() -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signing_in_resumes_what_signing_out_stopped_but_not_a_stop() {
+        use PersistedRecordingState::{Recording, SignedOut, Stopped};
+        assert!(sign_in_starts_recording(SignedOut, false, false)); // after a restart
+        assert!(sign_in_starts_recording(Recording, true, false)); // the first sign-in
+        // "signed_out" could not be saved, so the file has the old state or is empty.
+        assert!(sign_in_starts_recording(Recording, false, true));
+        assert!(sign_in_starts_recording(Stopped, false, true));
+        // The user's own Stop, and the "signed in" that every start sends.
+        assert!(!sign_in_starts_recording(Stopped, false, false));
+        assert!(!sign_in_starts_recording(Stopped, true, false));
+        assert!(!sign_in_starts_recording(Recording, false, false));
+    }
 
     // Startup capture watchdog decisions (PDOOM-1782). Pure functions only: arming the real
     // watchdog in a test would spawn a thread that restarts the installed agent after 60s.
