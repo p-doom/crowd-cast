@@ -26,20 +26,9 @@ use crate::sync::{EngineCommand, EngineStatus};
 /// Read by `main.rs` after the tray loop exits to decide the process exit code.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// Set by the background sign-in thread when OAuth completes.
-/// Read by the tray loop to refresh the auth display.
-static SIGN_IN_COMPLETED: AtomicBool = AtomicBool::new(false);
-
 /// Check if the user explicitly quit via the tray menu.
 pub fn was_quit_requested() -> bool {
     QUIT_REQUESTED.load(Ordering::SeqCst)
-}
-
-/// Signal the tray loop that a sign-in completed on a background thread, so it
-/// refreshes the account display. Used by the post-setup sign-in prompt in
-/// `main.rs`, whose OAuth flow typically finishes after the tray has started.
-pub fn notify_sign_in_completed() {
-    SIGN_IN_COMPLETED.store(true, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------------------
@@ -163,24 +152,44 @@ const DASHBOARD_URL: &str = "https://pdoom.org/crowd_cast_dashboard.html";
 // ---------------------------------------------------------------------------
 
 /// Compute the display strings for the auth section of the tray menu.
-/// Returns (account_text, sign_action_text, auth_configured).
+/// `None` while a token refresh holds the auth lock: "not known right now" must not be shown as
+/// "signed out", because a click on the menu item does what its label says.
 fn compute_auth_display(
     auth: &Option<std::sync::Arc<tokio::sync::Mutex<crate::auth::AuthManager>>>,
-) -> (String, String, bool) {
-    if let Some(ref auth) = auth {
-        if let Ok(mgr) = auth.try_lock() {
-            if let Some(email) = mgr.email() {
-                return (
-                    format!("Signed in as {}", email),
-                    "Sign out".to_string(),
-                    true,
-                );
-            }
-            return (String::new(), "Sign in with Google".to_string(), true);
+) -> Option<AuthDisplay> {
+    let Some(auth) = auth else {
+        return Some(AuthDisplay {
+            account_text: String::new(),
+            sign_action_text: "Sign in (not configured)".to_string(),
+            signed_in: false,
+        });
+    };
+    let mgr = auth.try_lock().ok()?;
+    Some(match mgr.email() {
+        Some(email) => AuthDisplay {
+            account_text: format!("Signed in as {}", email),
+            sign_action_text: "Sign out".to_string(),
+            signed_in: true,
+        },
+        None => AuthDisplay::signed_out(),
+    })
+}
+
+/// What the account section of the tray menu shows.
+struct AuthDisplay {
+    account_text: String,
+    sign_action_text: String,
+    signed_in: bool,
+}
+
+impl AuthDisplay {
+    fn signed_out() -> Self {
+        Self {
+            account_text: String::new(),
+            sign_action_text: "Sign in with Google".to_string(),
+            signed_in: false,
         }
-        return (String::new(), "Sign in with Google".to_string(), true);
     }
-    (String::new(), "Sign in (not configured)".to_string(), false)
 }
 
 // ---------------------------------------------------------------------------
@@ -201,9 +210,9 @@ pub struct TrayApp {
     auth: Option<std::sync::Arc<tokio::sync::Mutex<crate::auth::AuthManager>>>,
     auth_runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     // Cached display state for auth
-    account_display_text: String,
-    sign_action_display_text: String,
-    auth_configured: bool,
+    auth_display: AuthDisplay,
+    /// A sign-in was running when the loop last looked.
+    signing_in: bool,
 }
 
 impl TrayApp {
@@ -221,8 +230,10 @@ impl TrayApp {
         let updater = UpdaterController::new();
 
         // Compute initial auth display state
-        let (account_display_text, sign_action_display_text, auth_configured) =
-            compute_auth_display(&auth);
+        let auth_display = compute_auth_display(&auth).unwrap_or_else(|| {
+            crate::auth::mark_auth_changed(); // look again from the tray loop
+            AuthDisplay::signed_out()
+        });
 
         let uploads_paused = directories::ProjectDirs::from("dev", "crowd-cast", "agent")
             .and_then(|p| std::fs::read_to_string(p.data_dir().join("uploads_paused")).ok())
@@ -243,9 +254,8 @@ impl TrayApp {
             uploads_paused,
             auth,
             auth_runtime,
-            account_display_text,
-            sign_action_display_text,
-            auth_configured,
+            auth_display,
+            signing_in: false,
         })
     }
 
@@ -297,9 +307,9 @@ impl TrayApp {
         TrayDisplayState {
             icon_state,
             status_text,
-            account_text: self.account_display_text.clone(),
-            sign_action_text: self.sign_action_display_text.clone(),
-            auth_action_enabled: self.auth_configured,
+            account_text: self.auth_display.account_text.clone(),
+            sign_action_text: self.auth_display.sign_action_text.clone(),
+            auth_action_enabled: self.auth.is_some(),
             can_start,
             can_stop,
             uploads_text: if self.uploads_paused {
@@ -324,7 +334,6 @@ impl TrayApp {
         self.platform_tray.init()?;
 
         QUIT_REQUESTED.store(false, Ordering::SeqCst);
-        SIGN_IN_COMPLETED.store(false, Ordering::SeqCst);
 
         self.updater.start();
         if let Some(reason) = self.updater.reason() {
@@ -333,6 +342,7 @@ impl TrayApp {
 
         // Push initial display state (includes uploads_paused, auth, updater)
         self.refresh_display();
+        let mut restart_requested = false;
 
         loop {
             // Check for engine status updates (non-blocking)
@@ -362,9 +372,7 @@ impl TrayApp {
                 }
 
                 PlatformTrayPoll::RequestRestart => {
-                    self.platform_tray.prepare_for_restart();
-                    let _ = self.cmd_tx.try_send(EngineCommand::RestartProcess);
-                    break;
+                    restart_requested = true;
                 }
 
                 PlatformTrayPoll::Action(action) => match action {
@@ -427,10 +435,19 @@ impl TrayApp {
                 },
             }
 
-            // Check if sign-in completed on the background thread
-            if SIGN_IN_COMPLETED.swap(false, Ordering::SeqCst) {
-                self.update_auth_display();
-                self.refresh_display();
+            // Not during a sign-in: a restart would kill it (PDOOM-2050). The request is only
+            // reported once and leaving this loop ends the process, so keep it until then.
+            if restart_requested && !crate::auth::sign_in_in_progress() {
+                self.platform_tray.prepare_for_restart();
+                let _ = self.cmd_tx.try_send(EngineCommand::RestartProcess);
+                break;
+            }
+
+            // Signed in, signed out, or Google rejected the saved login.
+            if crate::auth::take_auth_changed() {
+                if self.update_auth_display() {
+                    self.refresh_display();
+                }
             }
 
             // Periodic background update check (bypasses Sparkle's scheduler
@@ -442,6 +459,12 @@ impl TrayApp {
                     self.updater.check_for_updates_in_background();
                 }
                 self.last_update_check = std::time::Instant::now();
+            }
+
+            let signing_in = crate::auth::sign_in_in_progress();
+            if signing_in != self.signing_in {
+                self.signing_in = signing_in;
+                self.update_updater_busy();
             }
 
             // Handle deferred auto-update install requests.
@@ -471,8 +494,10 @@ impl TrayApp {
 
             // On macOS, Sparkle terminates (and relaunches) the app for us, so we
             // only need a clean stop while recording; otherwise just clear it.
+            // Not during a sign-in; the request stays pending until it ends.
             #[cfg(not(target_os = "windows"))]
             match prepare_action {
+                _ if self.signing_in => {}
                 PrepareForUpdateAction::SendCommand => {
                     info!("Auto-update requested a clean stop before install");
                     // Mark as intentional so main exits with 0 (no KeepAlive restart)
@@ -518,8 +543,7 @@ impl TrayApp {
     fn update_status(&mut self, status: &EngineStatus) {
         self.last_status = Some(status.clone());
 
-        self.updater
-            .set_busy(status_blocks_immediate_update(status));
+        self.update_updater_busy();
 
         self.refresh_display();
 
@@ -538,54 +562,52 @@ impl TrayApp {
         );
     }
 
-    /// Refresh cached auth display strings from the auth manager.
-    fn update_auth_display(&mut self) {
-        let (account, sign_action, configured) = compute_auth_display(&self.auth);
-        self.account_display_text = account;
-        self.sign_action_display_text = sign_action;
-        self.auth_configured = configured;
+    /// Refresh the cached auth display from the auth manager. False if that is locked right now:
+    /// the cached state may be outdated, and the tray loop looks again next round.
+    fn update_auth_display(&mut self) -> bool {
+        let Some(display) = compute_auth_display(&self.auth) else {
+            crate::auth::mark_auth_changed();
+            return false;
+        };
+        self.auth_display = display;
+        true
     }
 
+    /// Tell the updater whether it must wait: for the recording, or for a sign-in, which the
+    /// restart after an update would kill.
+    fn update_updater_busy(&self) {
+        let status_blocks = self
+            .last_status
+            .as_ref()
+            .is_some_and(status_blocks_immediate_update);
+        self.updater.set_busy(status_blocks || self.signing_in);
+    }
+
+    /// The menu item was clicked: sign out or in, whichever its label said. Both run on a
+    /// background thread, because a token refresh can hold the auth lock for a while and the
+    /// tray must stay responsive.
     fn handle_sign_in(&mut self) {
         let (Some(auth), Some(rt)) = (self.auth.clone(), self.auth_runtime.clone()) else {
             warn!("Auth not configured — cannot sign in");
             return;
         };
 
-        // Check if already authenticated — if so, sign out
-        let is_authenticated = rt.block_on(async {
-            let mgr = auth.lock().await;
-            mgr.is_authenticated()
-        });
-
-        if is_authenticated {
+        if self.auth_display.signed_in {
             info!("Signing out...");
-            rt.block_on(async {
-                let mut mgr = auth.lock().await;
-                mgr.logout();
-            });
-            self.update_auth_display();
-            self.refresh_display();
+            crate::auth::AuthManager::delete_saved_login();
+            std::thread::spawn(move || rt.block_on(async { auth.lock().await.logout() }));
             return;
         }
 
         info!("Starting Google sign-in flow...");
-
-        // Run the OAuth flow on a background thread (can't block the main/tray thread)
-        let auth_clone = auth.clone();
-        std::thread::spawn(move || {
-            let result = rt.block_on(async {
-                let mut mgr = auth_clone.lock().await;
-                mgr.login().await
-            });
-            match result {
-                Ok(state) => {
-                    info!("Sign-in successful: {}", state.email);
-                    SIGN_IN_COMPLETED.store(true, Ordering::SeqCst);
-                }
-                Err(e) => {
-                    error!("Sign-in failed: {}", e);
-                }
+        std::thread::spawn(move || match rt.block_on(crate::auth::sign_in(&auth)) {
+            Ok(state) => info!("Sign-in successful: {}", state.email),
+            Err(e) if e.is::<crate::auth::SignInSuperseded>() => {
+                info!("Sign-in stopped: {}", e)
+            }
+            Err(e) => {
+                error!("Sign-in failed: {:#}", e);
+                super::notifications::show_sign_in_failed_notification();
             }
         });
     }
