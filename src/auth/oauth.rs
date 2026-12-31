@@ -50,6 +50,10 @@ pub fn sign_in_in_progress() -> bool {
     ACTIVE_SIGN_INS.load(Ordering::SeqCst) > 0
 }
 
+/// Set from the moment the user signs out until [`AuthManager::logout`] has run. A token refresh
+/// that ends in between must not store the login again.
+static SIGNING_OUT: AtomicBool = AtomicBool::new(false);
+
 /// The user started another sign-in while this one was still waiting.
 #[derive(Debug)]
 pub struct SignInSuperseded;
@@ -107,6 +111,8 @@ pub struct AuthManager {
     /// Where the login is stored (None if there is no data directory).
     path: Option<PathBuf>,
     token_url: String,
+    /// [`SIGNING_OUT`], except in tests.
+    signing_out: &'static AtomicBool,
 }
 
 impl AuthManager {
@@ -147,6 +153,7 @@ impl AuthManager {
             client_secret: client_secret.to_string(),
             path,
             token_url: token_url.to_string(),
+            signing_out: &SIGNING_OUT,
         }
     }
 
@@ -238,6 +245,12 @@ impl AuthManager {
         }
         self.state = Some(state);
         self.login_rejected = false;
+        // Checked after the write, so that it does not matter which of the two came first.
+        if self.signing_out.load(Ordering::SeqCst) {
+            if let Some(path) = &self.path {
+                delete_login_files(path);
+            }
+        }
     }
 
     /// Refresh the ID token using the stored refresh token.
@@ -292,6 +305,7 @@ impl AuthManager {
     /// Delete the saved login without waiting for the lock, which a token refresh can hold for a
     /// while. Call it before [`Self::logout`], so that quitting in between still signs out.
     pub fn delete_saved_login() {
+        SIGNING_OUT.store(true, Ordering::SeqCst);
         if let Some(path) = Self::auth_path() {
             delete_login_files(&path);
         }
@@ -304,6 +318,7 @@ impl AuthManager {
         }
         self.state = None;
         self.login_rejected = false;
+        self.signing_out.store(false, Ordering::SeqCst);
         mark_auth_changed();
         info!("Logged out");
     }
@@ -999,6 +1014,26 @@ mod tests {
         reloaded.logout();
         assert!(!dir.path().exists());
         assert!(!dir.manager("unused").is_authenticated());
+    }
+
+    #[tokio::test]
+    async fn a_refresh_during_a_sign_out_does_not_store_the_login_again() {
+        let dir = TempAuth::new();
+        let body = format!(r#"{{"id_token":"{}","expires_in":3600}}"#, id_token("a"));
+        let mut mgr = dir.manager(&fake_google("200 OK", body).await);
+        mgr.signing_out = Box::leak(Box::new(AtomicBool::new(false)));
+        mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
+        assert!(dir.path().exists());
+
+        mgr.signing_out.store(true, Ordering::SeqCst);
+        delete_login_files(&dir.path());
+        expire(&mut mgr);
+        let _ = mgr.get_valid_token().await;
+        assert!(!dir.path().exists());
+
+        mgr.logout();
+        mgr.complete_sign_in(tokens("a", Some("r2"))).unwrap();
+        assert!(dir.path().exists());
     }
 
     #[test]
