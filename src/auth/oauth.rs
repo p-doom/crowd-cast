@@ -20,9 +20,9 @@ use tracing::{debug, info, warn};
 
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
-/// How long a sign-in waits for the browser before it gives up. Long enough for a password and
-/// a second factor; short enough that a closed tab does not leave the sign-in pending all day.
-const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long a sign-in waits for the browser before it gives up. Long enough to reset a password
+/// or find the phone for a second factor. Restarts and updates wait that long too, so not longer.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Bound on each request to Google, so a dead connection cannot hold the auth lock forever.
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -421,14 +421,11 @@ fn expiry_after(expires_in_secs: u64) -> String {
 
 /// Google's answers when a saved login will never work again: revoked or expired, or damaged
 /// (older versions stored an empty refresh token if Google sent none). Anything else (a 5xx, a
-/// captive portal, a rate limit) may pass, so it must not count as signed out.
+/// captive portal, a rate limit) may pass, so it must not count as signed out. That includes
+/// `invalid_client` and `unauthorized_client`: they are about our Google setup, and once that is
+/// repaired every saved login works again.
 fn is_permanent_rejection(body: &str) -> bool {
-    const PERMANENT: [&str; 4] = [
-        "invalid_grant",
-        "invalid_request",
-        "invalid_client",
-        "unauthorized_client",
-    ];
+    const PERMANENT: [&str; 2] = ["invalid_grant", "invalid_request"];
     serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
         v.get("error")
             .and_then(|e| e.as_str())
@@ -1040,6 +1037,8 @@ mod tests {
         assert!(is_permanent_rejection(r#"{"error":"invalid_grant"}"#));
         assert!(is_permanent_rejection(r#"{"error":"invalid_request"}"#));
         assert!(!is_permanent_rejection(r#"{"error":"internal_failure"}"#));
+        assert!(!is_permanent_rejection(r#"{"error":"invalid_client"}"#));
+        assert!(!is_permanent_rejection(r#"{"error":"unauthorized_client"}"#));
         assert!(!is_permanent_rejection("<html>portal</html>"));
     }
 

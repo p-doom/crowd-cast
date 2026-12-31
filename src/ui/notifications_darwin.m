@@ -545,6 +545,32 @@ void notifications_show_upload_queue_warning(unsigned long count) {
     }
 }
 
+// Show a notification with the given title and text
+void notifications_show_message(const char* title, const char* body) {
+    if (!g_initialized) {
+        NSLog(@"[CrowdCast] Notifications not initialized");
+        return;
+    }
+
+    @autoreleasepool {
+        UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];
+        content.title = [NSString stringWithUTF8String:title];
+        content.body = [NSString stringWithUTF8String:body];
+
+        UNNotificationRequest *request = [UNNotificationRequest
+            requestWithIdentifier:[[NSUUID UUID] UUIDString]
+            content:content
+            trigger:nil];
+
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        [center addNotificationRequest:request withCompletionHandler:^(NSError * _Nullable error) {
+            if (error) {
+                NSLog(@"[CrowdCast] Failed to show notification: %@", error);
+            }
+        }];
+    }
+}
+
 // Screen capture could not start, and an automatic restart did not fix it (PDOOM-1782).
 // Posted from the startup watchdog thread while the main thread is still stuck in capture
 // setup, so it must not depend on the main run loop (UNUserNotificationCenter does not; an

@@ -35,6 +35,7 @@ pub fn start_sign_in(
     auth: std::sync::Arc<tokio::sync::Mutex<crate::auth::AuthManager>>,
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
 ) {
+    super::sign_in_prompt::forget_later();
     std::thread::spawn(move || match runtime.block_on(crate::auth::sign_in(&auth)) {
         Ok(state) => info!("Sign-in successful: {}", state.email),
         Err(e) if e.is::<crate::auth::SignInSuperseded>() => info!("Sign-in stopped: {}", e),
@@ -250,6 +251,9 @@ pub struct TrayApp {
     auth_display: AuthDisplay,
     /// A sign-in was running when the loop last looked.
     signing_in: bool,
+    /// A new install that records only after its first sign-in.
+    first_sign_in_required: bool,
+    last_sign_in_reminder_check: std::time::Instant,
 }
 
 impl TrayApp {
@@ -259,6 +263,7 @@ impl TrayApp {
         status_rx: broadcast::Receiver<EngineStatus>,
         auth: Option<std::sync::Arc<tokio::sync::Mutex<crate::auth::AuthManager>>>,
         auth_runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
+        first_sign_in_required: bool,
     ) -> Result<Self> {
         info!("Initializing system tray UI");
 
@@ -293,6 +298,8 @@ impl TrayApp {
             auth_runtime,
             auth_display,
             signing_in: false,
+            first_sign_in_required,
+            last_sign_in_reminder_check: std::time::Instant::now(),
         })
     }
 
@@ -491,6 +498,7 @@ impl TrayApp {
                 if self.update_auth_display() {
                     self.refresh_display();
                     if self.auth_display.signed_in {
+                        self.first_sign_in_required = false;
                         let stored = self.auth_display.stored;
                         if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedIn { stored }) {
                             error!("Failed to tell the engine about the sign-in: {}", e);
@@ -503,6 +511,8 @@ impl TrayApp {
             if let Some(failure) = failure {
                 self.show_sign_in_failure(failure);
             }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.remind_to_sign_in();
 
             // Periodic background update check (bypasses Sparkle's scheduler
             // which relies on NSUserDefaults that may not persist).
@@ -659,11 +669,11 @@ impl TrayApp {
 
     /// Tell the user a sign-in failed and offer another try.
     fn show_sign_in_failure(&self, failure: anyhow::Error) {
-        // Someone who closed the browser tab knows. Interrupting them minutes later is only
-        // worth it while nothing records without the sign-in.
         let waiting = matches!(self.last_status, Some(EngineStatus::SignInRequired));
-        if failure.is::<crate::auth::SignInTimedOut>() && !waiting {
-            return;
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (failure, waiting); // no dialogs here; start_sign_in logged the reason
+            super::notifications::show_sign_in_failed_notification();
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
@@ -685,10 +695,34 @@ impl TrayApp {
                     move |try_again| {
                         if try_again {
                             start_sign_in_unless_done(auth, rt);
+                        } else {
+                            super::sign_in_prompt::remember_later();
                         }
                     },
                 );
             }
+        }
+    }
+
+    /// Repeat the sign-in question while a new install still waits for its first sign-in. A PC
+    /// that only sleeps can run for days without a launch that would ask.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn remind_to_sign_in(&mut self) {
+        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+        if !self.first_sign_in_required || self.last_sign_in_reminder_check.elapsed() < CHECK_EVERY
+        {
+            return;
+        }
+        self.last_sign_in_reminder_check = std::time::Instant::now();
+        if self.auth_display.signed_in
+            || crate::auth::sign_in_in_progress()
+            || super::dialogs::any_open()
+            || !super::sign_in_prompt::is_due()
+        {
+            return;
+        }
+        if let (Some(auth), Some(rt)) = (self.auth.clone(), self.auth_runtime.clone()) {
+            super::sign_in_prompt::ask(auth, rt, true, || {});
         }
     }
 

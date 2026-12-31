@@ -55,6 +55,7 @@ mod ffi {
         );
         pub fn notifications_show_upload_queue_warning(count: usize);
         pub fn notifications_show_capture_stuck();
+        pub fn notifications_show_message(title: *const c_char, body: *const c_char);
         pub fn notifications_is_authorized() -> i32;
     }
 }
@@ -415,6 +416,28 @@ pub fn show_upload_queue_warning_notification(count: usize) {
         count
     );
     emit("Uploads paused", &body);
+}
+
+/// Show a notification with this title and text.
+pub fn show_message_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        // The text can come from the server; a NUL in it must not lose the notification.
+        let c = |s: &str| CString::new(s.replace('\0', "")).expect("no NUL left");
+        let (title, body) = (c(title), c(body));
+        unsafe { ffi::notifications_show_message(title.as_ptr(), body.as_ptr()) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    emit(title, body);
+}
+
+/// Tell the user that their sign-in failed or timed out. The browser may only show that it cannot
+/// reach the page.
+pub fn show_sign_in_failed_notification() {
+    show_message_notification(
+        "Google sign-in did not work",
+        "Click the crowd-cast icon and choose \"Sign in with Google\" to try again.",
+    );
 }
 
 /// Show notification when post-wizard setup starts
