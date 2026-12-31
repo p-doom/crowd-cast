@@ -2,6 +2,8 @@
 
 use std::sync::Mutex;
 use tracing::info;
+#[cfg(target_os = "windows")]
+use tracing::warn;
 
 /// The titles of the questions on screen.
 static OPEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
@@ -86,23 +88,97 @@ fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> Option<bool> 
 /// MB_TOPMOST | MB_SETFOREGROUND: the first box opens before the tray exists and, after a
 /// fresh install, in a process relaunched by the hidden OBS bootstrap updater, so a plain box
 /// can land behind the browser or installer and look like it never appeared (#189).
+/// The flags alone were not enough: on a test machine the box was behind other windows and not
+/// topmost, so [`keep_on_top`] checks it while it is open.
 #[cfg(target_os = "windows")]
 fn ask(title: &str, text: &str, primary: &str, secondary: &str) -> Option<bool> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+        KillTimer, MessageBoxW, SetTimer, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST,
+        MB_YESNO,
     };
     let title = HSTRING::from(title);
     let text = HSTRING::from(format!("{text}\n\nYes: {primary}\nNo: {secondary}"));
     let choice = unsafe {
-        MessageBoxW(
+        // The message box handles this thread's messages while it is open, timers included.
+        let timer = SetTimer(HWND::default(), 0, 250, Some(keep_on_top));
+        if timer == 0 {
+            warn!("Could not start the check that keeps the question on top");
+        }
+        let choice = MessageBoxW(
             HWND::default(),
             &text,
             &title,
             MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
-        )
+        );
+        if timer != 0 {
+            let _ = KillTimer(HWND::default(), timer);
+        }
+        choice
     };
     // 0: the box could not be shown.
     (choice.0 != 0).then_some(choice == IDYES)
+}
+
+/// Timer callback in the thread that shows a message box: put the box back on top if it is not
+/// topmost. Does not activate it, so it never takes the keyboard from someone who is typing.
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn keep_on_top(
+    _: windows::Win32::Foundation::HWND,
+    _: u32,
+    _: usize,
+    _: u32,
+) {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+    let _ = EnumThreadWindows(GetCurrentThreadId(), Some(raise_message_box), LPARAM(0));
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn raise_message_box(
+    hwnd: windows::Win32::Foundation::HWND,
+    _: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    use std::cell::Cell;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowLongW, IsWindowVisible, SetWindowPos,
+        GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOPMOST,
+    };
+    thread_local! {
+        // Each question has its own thread, so these are per question.
+        static SEEN: Cell<bool> = const { Cell::new(false) };
+        static RAISED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    // "#32770" is the system's class for dialogs. The thread can own other, hidden windows.
+    let mut class = [0u16; 16];
+    let len = GetClassNameW(hwnd, &mut class) as usize;
+    if String::from_utf16_lossy(&class[..len]) != "#32770" || !IsWindowVisible(hwnd).as_bool() {
+        return true.into();
+    }
+
+    let topmost = || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+    let was_topmost = topmost();
+    if !SEEN.replace(true) {
+        info!(
+            "Question is on screen (topmost: {}, foreground: {})",
+            was_topmost,
+            GetForegroundWindow() == hwnd
+        );
+    }
+    if !was_topmost {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let result = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        // Once per question: this runs four times a second.
+        if !RAISED.replace(true) {
+            warn!(
+                "Question was not topmost; raised it (result: {:?}, topmost now: {})",
+                result,
+                topmost()
+            );
+        }
+    }
+    true.into()
 }
