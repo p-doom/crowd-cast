@@ -1,0 +1,293 @@
+//! The server's "you may not upload" answers, and when to tell the user about them.
+//!
+//! Only answers about the account count (signed out, account not linked to a participant).
+//! Network errors and server trouble pass by themselves and are not reported.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
+use tracing::warn;
+
+/// Refusals must last this long before the first notification.
+const WARN_AFTER_SECS: i64 = 30 * 60;
+/// Then remind twice a day.
+const WARN_EVERY_SECS: i64 = 12 * 60 * 60;
+
+/// The upload gate refused this account. The body is `{"message": "...", "reason": "..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UploadRefused {
+    pub reason: String,
+    pub message: String,
+    /// Which sign-in the request belonged to, see [`current_sign_in`].
+    #[serde(skip)]
+    pub sign_in: u64,
+    /// The request carried a login, so the app shows "signed in".
+    #[serde(skip)]
+    pub had_token: bool,
+}
+
+impl UploadRefused {
+    /// None unless this is the gate's own answer. A 403 from a proxy or firewall has no reason.
+    pub fn from_response(status: u16, body: &str) -> Option<Self> {
+        matches!(status, 401 | 403)
+            .then(|| serde_json::from_str(body).ok())
+            .flatten()
+    }
+
+    pub fn is_signed_out(&self) -> bool {
+        self.reason == "sign_in_required"
+    }
+
+    /// Title and text of the notification.
+    pub fn notification(&self) -> (&'static str, &str) {
+        if self.is_signed_out() && self.had_token {
+            (
+                "Not uploading: sign in again",
+                "Your recordings are not uploading. Click the crowd-cast icon, choose \
+                 \"Sign out\", then \"Sign in with Google\".",
+            )
+        } else if self.is_signed_out() {
+            (
+                "Not uploading: sign in",
+                "Your recordings are not uploading. Click the crowd-cast icon and choose \
+                 \"Sign in with Google\".",
+            )
+        } else {
+            ("Uploads refused", &self.message)
+        }
+    }
+}
+
+impl std::fmt::Display for UploadRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Upload refused ({}): {}", self.reason, self.message)
+    }
+}
+
+impl std::error::Error for UploadRefused {}
+
+/// Survives restarts: many people never run the app for long enough otherwise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Episode {
+    /// First refusal since the last accepted upload (unix seconds).
+    since: i64,
+    last_warned: Option<i64>,
+}
+
+#[derive(Default)]
+struct Tracker {
+    path: Option<PathBuf>,
+    episode: Option<Episode>,
+    /// Counts the sign-ins in this process.
+    sign_in: u64,
+    /// The user just signed in: if this account is refused, say so right away.
+    just_signed_in: bool,
+}
+
+impl Tracker {
+    fn load(path: Option<PathBuf>) -> Self {
+        let episode = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok());
+        Self {
+            path,
+            episode,
+            ..Self::default()
+        }
+    }
+
+    fn store(&self) {
+        let Some(path) = &self.path else { return };
+        let result = match &self.episode {
+            Some(episode) => serde_json::to_string(episode)
+                .map_err(std::io::Error::from)
+                .and_then(|json| std::fs::write(path, json)),
+            None => match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        };
+        if let Err(e) = result {
+            warn!("Failed to store the upload refusal state: {}", e);
+        }
+    }
+
+    /// Refused since the last accepted upload or sign-in.
+    fn is_refused(&self) -> bool {
+        self.episode.is_some()
+    }
+
+    /// Record a refusal. True if the user should be told now.
+    fn refused(&mut self, now: i64, refusal: &UploadRefused) -> bool {
+        if refusal.sign_in != self.sign_in {
+            return false; // sent before the user signed in again
+        }
+        let is_new = self.episode.is_none();
+        let episode = self.episode.get_or_insert(Episode {
+            since: now,
+            last_warned: None,
+        });
+        let due = match episode.last_warned {
+            // abs(): a clock that was wrong and got corrected must not silence this for long.
+            Some(last) => (now - last).abs() >= WARN_EVERY_SECS,
+            None => (now - episode.since).abs() >= WARN_AFTER_SECS,
+        };
+        let wrong_account = std::mem::take(&mut self.just_signed_in) && !refusal.is_signed_out();
+        let warn_now = due || wrong_account;
+        if warn_now {
+            episode.last_warned = Some(now);
+        }
+        if is_new || warn_now {
+            self.store();
+        }
+        warn_now
+    }
+
+    fn accepted(&mut self) {
+        self.just_signed_in = false;
+        if self.episode.take().is_some() {
+            self.store();
+        }
+    }
+
+    fn signed_in(&mut self) {
+        self.accepted();
+        self.sign_in += 1;
+        self.just_signed_in = true;
+    }
+}
+
+static TRACKER: LazyLock<Mutex<Tracker>> = LazyLock::new(|| {
+    let path = directories::ProjectDirs::from("dev", "crowd-cast", "agent")
+        .map(|p| p.data_dir().join("upload_refused.json"));
+    Mutex::new(Tracker::load(path))
+});
+
+/// The gate refused an upload. True if the user should be told now.
+pub fn record_refused(refusal: &UploadRefused) -> bool {
+    let mut tracker = TRACKER.lock().unwrap();
+    let was_refused = tracker.is_refused();
+    let warn_now = tracker.refused(chrono::Utc::now().timestamp(), refusal);
+    if tracker.is_refused() != was_refused {
+        crate::auth::mark_auth_changed(); // the tray's account line shows it
+    }
+    warn_now
+}
+
+/// The gate accepted an upload that was sent with login number `sign_in`.
+pub fn record_accepted(sign_in: u64) {
+    let mut tracker = TRACKER.lock().unwrap();
+    if sign_in != tracker.sign_in {
+        return; // sent before the user signed in again
+    }
+    let was_refused = tracker.is_refused();
+    tracker.accepted();
+    if was_refused {
+        crate::auth::mark_auth_changed();
+    }
+}
+
+/// The user signed in, maybe with another account: earlier refusals no longer count.
+pub fn record_signed_in() {
+    TRACKER.lock().unwrap().signed_in();
+}
+
+/// Number of the current sign-in. An answer to a request from an earlier one says nothing about
+/// the account signed in now.
+pub fn current_sign_in() -> u64 {
+    TRACKER.lock().unwrap().sign_in
+}
+
+/// Whether the server refuses this account, as far as we know.
+pub fn is_refused() -> bool {
+    TRACKER.lock().unwrap().is_refused()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOUR: i64 = 3600;
+    const T0: i64 = 1_800_000_000;
+
+    fn refusal(reason: &str) -> UploadRefused {
+        UploadRefused {
+            reason: reason.into(),
+            message: "why".into(),
+            sign_in: 0,
+            had_token: false,
+        }
+    }
+
+    #[test]
+    fn only_the_gates_own_answers_count() {
+        let body = r#"{"message":"Sign in","reason":"sign_in_required"}"#;
+        assert!(UploadRefused::from_response(401, body).is_some());
+        assert!(UploadRefused::from_response(403, r#"{"message":"Forbidden"}"#).is_none());
+        assert!(UploadRefused::from_response(403, "<html>").is_none());
+        // Trouble that passes by itself, and a malformed request.
+        assert!(UploadRefused::from_response(503, body).is_none());
+        assert!(UploadRefused::from_response(400, body).is_none());
+    }
+
+    #[test]
+    fn warns_after_30_minutes_and_then_twice_a_day() {
+        let mut t = Tracker::default();
+        let r = refusal("sign_in_required");
+        assert!(!t.refused(T0, &r));
+        assert!(!t.refused(T0 + 29 * 60, &r));
+        assert!(t.refused(T0 + 30 * 60, &r));
+        assert!(!t.refused(T0 + 12 * HOUR, &r));
+        assert!(t.refused(T0 + 30 * 60 + 12 * HOUR, &r));
+    }
+
+    #[test]
+    fn an_accepted_upload_starts_over() {
+        let mut t = Tracker::default();
+        let r = refusal("sign_in_required");
+        t.refused(T0, &r);
+        t.accepted();
+        assert!(!t.is_refused());
+        assert!(!t.refused(T0 + HOUR, &r));
+    }
+
+    #[test]
+    fn a_refused_new_account_is_reported_at_once_but_only_once() {
+        let at_sign_in = |sign_in, reason| UploadRefused {
+            sign_in,
+            ..refusal(reason)
+        };
+        let mut t = Tracker::default();
+        t.signed_in();
+        // The answer to a request from before the sign-in neither counts nor uses this up.
+        assert!(!t.refused(T0, &at_sign_in(0, "not_accepted")));
+        assert!(!t.is_refused());
+        assert!(t.refused(T0, &at_sign_in(1, "not_accepted")));
+        assert!(!t.refused(T0 + HOUR, &at_sign_in(1, "not_accepted")));
+        t.signed_in();
+        assert!(!t.refused(T0, &at_sign_in(2, "sign_in_required")));
+    }
+
+    #[test]
+    fn the_text_fits_the_menu() {
+        let mut r = refusal("sign_in_required");
+        assert!(!r.notification().1.contains("Sign out"));
+        r.had_token = true;
+        assert!(r.notification().1.contains("Sign out"));
+        r.reason = "not_accepted".into();
+        assert_eq!(r.notification().1, "why");
+    }
+
+    #[test]
+    fn a_restart_does_not_reset_the_clock() {
+        let path = std::env::temp_dir().join(format!("cc-refused-{}", uuid::Uuid::new_v4()));
+        let r = refusal("sign_in_required");
+        assert!(!Tracker::load(Some(path.clone())).refused(T0, &r));
+        assert!(Tracker::load(Some(path.clone())).refused(T0 + HOUR, &r));
+        let mut t = Tracker::load(Some(path.clone()));
+        assert!(!t.refused(T0 + 2 * HOUR, &r));
+        t.accepted();
+        assert!(!path.exists());
+    }
+}

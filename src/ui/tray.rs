@@ -29,6 +29,11 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Why the last sign-in failed, for the tray loop to show (it knows if recording waits for it).
 static SIGN_IN_FAILURE: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
 
+/// The user confirmed the sign-out. The tray loop does it, so that it cannot overtake or be
+/// overtaken by the loop's own "signed in" message to the engine.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static SIGN_OUT_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
 /// Sign in on a background thread, so the browser round trip never blocks the caller. The tray
 /// loop picks up the result: `auth::take_auth_changed` on success, `SIGN_IN_FAILURE` otherwise.
 pub fn start_sign_in(
@@ -201,7 +206,11 @@ fn compute_auth_display(
     let mgr = auth.try_lock().ok()?;
     Some(match mgr.email() {
         Some(email) => AuthDisplay {
-            account_text: format!("Signed in as {}", email),
+            account_text: if crate::upload::refusal::is_refused() {
+                format!("Uploads refused for {}", email)
+            } else {
+                format!("Signed in as {}", email)
+            },
             sign_action_text: "Sign out".to_string(),
             signed_in: true,
             stored: mgr.is_stored(),
@@ -222,7 +231,7 @@ struct AuthDisplay {
 impl AuthDisplay {
     fn signed_out() -> Self {
         Self {
-            account_text: String::new(),
+            account_text: "Not uploading: sign in".to_string(),
             sign_action_text: "Sign in with Google".to_string(),
             signed_in: false,
             stored: false,
@@ -249,6 +258,8 @@ pub struct TrayApp {
     auth_runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     // Cached display state for auth
     auth_display: AuthDisplay,
+    /// The last sign-out, which may still wait for the auth lock.
+    sign_out_thread: Option<std::thread::JoinHandle<()>>,
     /// A sign-in was running when the loop last looked.
     signing_in: bool,
     /// A new install that records only after its first sign-in.
@@ -272,10 +283,10 @@ impl TrayApp {
         let updater = UpdaterController::new();
 
         // Compute initial auth display state
-        let auth_display = compute_auth_display(&auth).unwrap_or_else(|| {
-            crate::auth::mark_auth_changed(); // look again from the tray loop
-            AuthDisplay::signed_out()
-        });
+        let auth_display = compute_auth_display(&auth).unwrap_or_else(AuthDisplay::signed_out);
+        // Look again from the tray loop, which also tells the engine if we are signed in. That
+        // covers a sign-in whose process ended before the engine heard of it.
+        crate::auth::mark_auth_changed();
 
         let uploads_paused = directories::ProjectDirs::from("dev", "crowd-cast", "agent")
             .and_then(|p| std::fs::read_to_string(p.data_dir().join("uploads_paused")).ok())
@@ -297,6 +308,7 @@ impl TrayApp {
             auth,
             auth_runtime,
             auth_display,
+            sign_out_thread: None,
             signing_in: false,
             first_sign_in_required,
             last_sign_in_reminder_check: std::time::Instant::now(),
@@ -493,8 +505,18 @@ impl TrayApp {
                 break;
             }
 
-            // Signed in, signed out, or Google rejected the saved login.
-            if crate::auth::take_auth_changed() {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if SIGN_OUT_CONFIRMED.swap(false, Ordering::SeqCst) {
+                self.sign_out();
+            }
+
+            // Signed in, signed out, or Google rejected the saved login. Not while a sign-out
+            // still waits for the lock: we would look signed in and resume the recording.
+            let signing_out = self
+                .sign_out_thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished());
+            if !signing_out && crate::auth::take_auth_changed() {
                 if self.update_auth_display() {
                     self.refresh_display();
                     if self.auth_display.signed_in {
@@ -658,13 +680,36 @@ impl TrayApp {
         };
 
         if self.auth_display.signed_in {
-            info!("Signing out...");
-            crate::auth::AuthManager::delete_saved_login();
-            std::thread::spawn(move || rt.block_on(async { auth.lock().await.logout() }));
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            super::dialogs::ask_in_background(
+                "Sign out of crowd-cast?",
+                "Recording stops, and nothing uploads until you sign in again.".to_string(),
+                "Sign Out",
+                "Cancel",
+                |sign_out| SIGN_OUT_CONFIRMED.store(sign_out, Ordering::SeqCst),
+            );
+            // Linux has no dialog here, so it signs out as before and keeps recording.
+            #[cfg(target_os = "linux")]
+            self.sign_out();
             return;
         }
 
         start_sign_in(auth, rt);
+    }
+
+    fn sign_out(&mut self) {
+        let (Some(auth), Some(rt)) = (self.auth.clone(), self.auth_runtime.clone()) else {
+            return;
+        };
+        info!("Signing out...");
+        crate::auth::AuthManager::delete_saved_login();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedOut) {
+            error!("Failed to stop recording for the sign-out: {}", e);
+        }
+        self.sign_out_thread = Some(std::thread::spawn(move || {
+            rt.block_on(async { auth.lock().await.logout() })
+        }));
     }
 
     /// Tell the user a sign-in failed and offer another try.

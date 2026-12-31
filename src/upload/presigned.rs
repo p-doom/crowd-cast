@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+use super::refusal::{self, UploadRefused};
 use crate::auth::AuthManager;
 use crate::config::Config;
 use crate::data::CompletedChunk;
@@ -36,6 +37,14 @@ struct PresignResponse {
     content_type: String,
 }
 
+/// What a request is sent with.
+struct Login {
+    /// None if signed out.
+    token: Option<String>,
+    /// Which sign-in it belongs to, see [`refusal::current_sign_in`].
+    sign_in: u64,
+}
+
 /// Uploader for completed chunks
 ///
 /// Uses streaming uploads to avoid loading entire video files into RAM.
@@ -58,11 +67,21 @@ impl Uploader {
         }
     }
 
-    /// Get a valid auth token if authenticated, or None.
-    async fn get_auth_token(&self) -> Option<String> {
-        let auth = self.auth.as_ref()?;
+    /// Get the current login. An error means "signed in, but the token
+    /// could not be refreshed right now": sending the request without a token would get a
+    /// misleading "sign in" back.
+    async fn login(&self) -> Result<Login> {
+        let Some(auth) = &self.auth else {
+            return Ok(Login {
+                token: None,
+                sign_in: refusal::current_sign_in(),
+            });
+        };
         let mut mgr = auth.lock().await;
-        mgr.get_valid_token().await
+        Ok(Login {
+            token: mgr.get_valid_token().await?,
+            sign_in: refusal::current_sign_in(),
+        })
     }
 
     fn compile_time_endpoint() -> Option<&'static str> {
@@ -102,7 +121,7 @@ impl Uploader {
         file_name: &str,
         version: &str,
         user_id: &str,
-        auth_token: Option<&str>,
+        login: &Login,
     ) -> Result<PresignResponse> {
         let presign_request = PresignRequest {
             file_name: file_name.to_string(),
@@ -116,7 +135,7 @@ impl Uploader {
             .json(&presign_request)
             .timeout(std::time::Duration::from_secs(30));
 
-        if let Some(token) = auth_token {
+        if let Some(token) = &login.token {
             req = req.header("Authorization", format!("Bearer {}", token));
         }
 
@@ -132,6 +151,16 @@ impl Uploader {
         // Keep the status and (a slice of) the body in the error: a gateway or Lambda rejection
         // used to surface only as "missing field `uploadUrl`", which hid the real cause.
         let preview = || body.chars().take(300).collect::<String>();
+        if let Some(mut refused) = UploadRefused::from_response(status.as_u16(), &body) {
+            refused.sign_in = login.sign_in;
+            refused.had_token = login.token.is_some();
+            if let (Some(auth), Some(token)) = (&self.auth, &login.token) {
+                if refused.is_signed_out() {
+                    auth.lock().await.distrust_token(token);
+                }
+            }
+            return Err(refused.into());
+        }
         if !status.is_success() {
             anyhow::bail!(
                 "Pre-signed URL request returned HTTP {} — {}",
@@ -175,8 +204,7 @@ impl Uploader {
             env!("CARGO_PKG_VERSION")
         };
         let user_id = Self::compute_user_id();
-        let auth_token = self.get_auth_token().await;
-        let auth_token_ref = auth_token.as_deref();
+        let login = self.login().await?;
 
         // 1. Get pre-signed URL for video (if path is available)
         let mut video_presign: Option<PresignResponse> = None;
@@ -189,7 +217,7 @@ impl Uploader {
                 .context("Failed to get video filename")?;
             let file_name = format!("recordings/{}", video_file);
             let presign_response = self
-                .request_presigned_url(endpoint, &file_name, version, &user_id, auth_token_ref)
+                .request_presigned_url(endpoint, &file_name, version, &user_id, &login)
                 .await?;
             debug!(
                 "Got pre-signed URL for video chunk {} (key: {})",
@@ -207,9 +235,11 @@ impl Uploader {
                 &keylog_file_name,
                 version,
                 &user_id,
-                auth_token_ref,
+                &login,
             )
             .await?;
+        // The server accepts this account; a transfer that fails now is another matter.
+        refusal::record_accepted(login.sign_in);
         debug!(
             "Got pre-signed URL for keylogs chunk {} (key: {})",
             chunk.chunk_id, keylog_presign.key
@@ -344,11 +374,11 @@ impl Uploader {
             env!("CARGO_PKG_VERSION")
         };
         let user_id = Self::compute_user_id();
-        let auth_token = self.get_auth_token().await;
+        let login = self.login().await?;
 
         let file_name = format!("logs/{}", remote_name);
         let presign = self
-            .request_presigned_url(endpoint, &file_name, version, &user_id, auth_token.as_deref())
+            .request_presigned_url(endpoint, &file_name, version, &user_id, &login)
             .await?;
         debug!("Got pre-signed URL for log file (key: {})", presign.key);
 

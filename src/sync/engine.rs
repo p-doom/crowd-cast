@@ -119,6 +119,7 @@ fn free_space_bytes(path: &std::path::Path) -> Option<u64> {
 /// status-item identity. Falls back to Unix exec on other platforms.
 fn restart_process() -> ! {
     info!("Restarting process for fresh OBS context...");
+    save_pending_sign_out();
 
     // Intentional, logged restart; clear the "run in progress" marker so the relaunched
     // process does not misread this handoff as an unclean exit (PDOOM-1448, part 3). Runs
@@ -1380,6 +1381,8 @@ fn watch_startup_capture(done: Arc<AtomicBool>) {
 enum PersistedRecordingState {
     Recording,
     Stopped,
+    /// Stopped by signing out. Unlike `Stopped`, the next sign-in resumes recording.
+    SignedOut,
 }
 
 fn recording_state_path() -> Option<PathBuf> {
@@ -1403,23 +1406,80 @@ fn read_recording_state() -> Option<PersistedRecordingState> {
     match content.trim() {
         "recording" | "paused" => Some(PersistedRecordingState::Recording),
         "stopped" => Some(PersistedRecordingState::Stopped),
+        "signed_out" => Some(PersistedRecordingState::SignedOut),
         _ => None,
     }
 }
+
+/// When the user signed out, if recording is still stopped because of that.
+pub fn signed_out_at() -> Option<std::time::SystemTime> {
+    if read_recording_state() != Some(PersistedRecordingState::SignedOut) {
+        return None;
+    }
+    std::fs::metadata(recording_state_path()?)
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// Whether a sign-in starts recording. `waited`: it was held back for a first sign-in.
+/// `stopped_by_sign_out`: stopped by a sign-out in this process, which counts even if that could
+/// not be saved. Never against the user's own Stop.
+fn sign_in_starts_recording(
+    saved: PersistedRecordingState,
+    waited: bool,
+    stopped_by_sign_out: bool,
+) -> bool {
+    match saved {
+        PersistedRecordingState::SignedOut => true,
+        PersistedRecordingState::Recording => waited || stopped_by_sign_out,
+        PersistedRecordingState::Stopped => stopped_by_sign_out,
+    }
+}
+
+/// A sign-out that could not be saved. Until it is, a restart would find the old state and record
+/// someone who signed out, so [`save_pending_sign_out`] keeps trying.
+static SIGN_OUT_UNSAVED: AtomicBool = AtomicBool::new(false);
 
 fn write_recording_state(state: PersistedRecordingState) {
     let Some(path) = recording_state_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let result = write_recording_state_to(&path, state);
+    // Any later state replaces a sign-out that is still waiting.
+    let unsaved_sign_out = result.is_err() && state == PersistedRecordingState::SignedOut;
+    SIGN_OUT_UNSAVED.store(unsaved_sign_out, AtomicOrdering::SeqCst);
+    if let Err(e) = result {
+        warn!("Failed to persist recording state {:?}: {}", state, e);
     }
+}
+
+fn write_recording_state_to(path: &Path, state: PersistedRecordingState) -> std::io::Result<()> {
     let s = match state {
         PersistedRecordingState::Recording => "recording",
         PersistedRecordingState::Stopped => "stopped",
+        PersistedRecordingState::SignedOut => "signed_out",
     };
-    if let Err(e) = std::fs::write(&path, s) {
-        warn!("Failed to persist recording state: {}", e);
+    // On Windows a virus scanner or backup can hold the file for a moment.
+    let mut tries_left = 4;
+    loop {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(path, s) {
+            Err(_) if tries_left > 0 => {
+                tries_left -= 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Try again to save a sign-out. Does nothing if none is waiting.
+fn save_pending_sign_out() {
+    if SIGN_OUT_UNSAVED.load(AtomicOrdering::SeqCst) {
+        write_recording_state(PersistedRecordingState::SignedOut);
     }
 }
 
@@ -1871,6 +1931,11 @@ pub struct SyncEngine {
     capture_dead_paused: bool,
     /// A new install that has not signed in yet: `start_recording` does nothing but say so.
     waiting_for_first_sign_in: bool,
+    /// Signing out stopped the recording; see `PersistedRecordingState::SignedOut`. Kept here
+    /// too, because saving the state can fail (a full disk).
+    stopped_by_sign_out: bool,
+    /// When `save_pending_sign_out` last ran.
+    last_sign_out_save: Instant,
     /// Idle timeout duration (cached from config, Duration::ZERO means disabled)
     idle_timeout: Duration,
     /// Whether to pause uploads during idle
@@ -2144,6 +2209,8 @@ unintended app video."
             last_lock_check: Instant::now(),
             capture_dead_paused: false,
             waiting_for_first_sign_in,
+            stopped_by_sign_out: false,
+            last_sign_out_save: Instant::now(),
             idle_timeout,
             pause_uploads_on_idle,
             last_status_kind: None,
@@ -4374,6 +4441,16 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                     "Failed to upload segment {}: {:#} (attempt {}, retry queue: {})",
                                     chunk_id, e, attempt, retry_queue.len()
                                 );
+                                if let Some(refused) =
+                                    e.downcast_ref::<crate::upload::refusal::UploadRefused>()
+                                {
+                                    if crate::upload::refusal::record_refused(refused) {
+                                        let (title, text) = refused.notification();
+                                        crate::ui::notifications::show_message_notification(
+                                            title, text,
+                                        );
+                                    }
+                                }
                                 let mut delay = backoff_for_attempt(attempt);
                                 delay = delay.mul_f64(jitter_multiplier(&chunk_id, attempt));
                                 if delay > MAX_RETRY_BACKOFF {
@@ -4573,8 +4650,11 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     self.reset_segment_timer();
                 }
             }
-            PersistedRecordingState::Stopped => {
-                info!("Recording state: stopped (not auto-starting)");
+            PersistedRecordingState::Stopped | PersistedRecordingState::SignedOut => {
+                info!("Recording state: {:?} (not auto-starting)", desired_state);
+                if desired_state == PersistedRecordingState::SignedOut {
+                    self.send_status_force(EngineStatus::SignInRequired);
+                }
             }
         }
 
@@ -4755,6 +4835,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                             // the participant's Stop did nothing (PDOOM-1971).
                             #[cfg(target_os = "windows")]
                             write_recording_state(PersistedRecordingState::Stopped);
+                            self.stopped_by_sign_out = false; // their own Stop counts now
                             self.stop_recording().await?;
                             write_recording_state(PersistedRecordingState::Stopped);
                             self.reset_segment_timer();
@@ -4899,6 +4980,8 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                     read_recording_state(),
                                     Some(PersistedRecordingState::Recording)
                                 );
+                            // The file can still say "recording" if the sign-out was not saved.
+                            let was_active = was_active && !self.stopped_by_sign_out;
                             if self.current_session.is_some() {
                                 let session = obs_call_with_watchdog(
                                     || tokio::task::block_in_place(|| self.capture_ctx.stop_recording()),
@@ -4995,8 +5078,10 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                             }
                         }
                         EngineCommand::SignedIn { stored } => self.handle_signed_in(stored).await,
+                        EngineCommand::SignedOut => self.handle_signed_out().await,
                         EngineCommand::Shutdown => {
                             info!("Shutdown command received");
+                            save_pending_sign_out();
                             #[cfg(target_os = "windows")]
                             SHUTDOWN_IN_PROGRESS.store(true, AtomicOrdering::SeqCst);
                             self.input_backend.stop();
@@ -5032,6 +5117,11 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
 
                 // Poll frontmost app and check for display changes
                 _ = poll_timer.tick() => {
+                    if self.last_sign_out_save.elapsed() >= Duration::from_secs(10) {
+                        self.last_sign_out_save = Instant::now();
+                        save_pending_sign_out();
+                    }
+
                     #[cfg(target_os = "windows")]
                     self.poll_session_lock().await;
 
@@ -5437,7 +5527,9 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             if let Err(e) = self.persist_segment_without_stopping_output().await {
                 error!("Resume restart: failed to persist the current segment: {}", e);
             }
-            write_recording_state(PersistedRecordingState::Recording);
+            if !self.stopped_by_sign_out {
+                write_recording_state(PersistedRecordingState::Recording);
+            }
             restart_process(); // spawns a replacement and exits; never returns
         }
 
@@ -5538,26 +5630,34 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
         if let Err(e) = self.persist_segment_without_stopping_output().await {
             error!("Encoder failure restart: failed to persist the current segment: {}", e);
         }
-        write_recording_state(PersistedRecordingState::Recording);
+        if !self.stopped_by_sign_out {
+            write_recording_state(PersistedRecordingState::Recording);
+        }
         restart_process(); // spawns a replacement and exits; never returns
     }
 
-    /// The user signed in. If this is the sign-in a new install was waiting for, start recording
-    /// unless they pressed Stop.
+    /// The user is signed in. Start recording if it was waiting for that: a new install's first
+    /// sign-in, or the return after signing out. Never against the user's own Stop.
     async fn handle_signed_in(&mut self, stored: bool) {
-        if !self.waiting_for_first_sign_in {
-            return;
+        let was_waiting = std::mem::take(&mut self.waiting_for_first_sign_in);
+        if was_waiting {
+            info!("First sign-in done; recording is no longer held back");
+            if !stored {
+                // Signed out again after a restart, so the next launch must still wait.
+                warn!("The login could not be saved; keeping the first sign-in required");
+            } else if let Err(e) = self.config.clear_sign_in_required() {
+                // Harmless: the next launch finds the login and clears it again.
+                warn!("Failed to save that the first sign-in is done: {:#}", e);
+            }
         }
-        info!("First sign-in done; recording is no longer held back");
-        self.waiting_for_first_sign_in = false;
-        if !stored {
-            // Signed out again after a restart, so the next launch must still wait.
-            warn!("The login could not be saved; keeping the first sign-in required");
-        } else if let Err(e) = self.config.clear_sign_in_required() {
-            // Harmless: the next launch finds the login and clears it again.
-            warn!("Failed to save that the first sign-in is done: {:#}", e);
+        let stopped_by_sign_out = std::mem::take(&mut self.stopped_by_sign_out);
+        let saved = self.desired_recording_state();
+        let start = sign_in_starts_recording(saved, was_waiting, stopped_by_sign_out);
+        if start && !was_waiting {
+            info!("Signed in again; resuming the recording that signing out stopped");
+            write_recording_state(PersistedRecordingState::Recording);
         }
-        if self.desired_recording_state() == PersistedRecordingState::Recording {
+        if start {
             if let Err(e) = self.start_recording().await {
                 error!("Failed to start recording after sign-in: {}", e);
                 self.send_status_force(EngineStatus::Error(format!(
@@ -5567,9 +5667,63 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             } else {
                 self.reset_segment_timer();
             }
-        } else {
+        } else if was_waiting {
             self.send_status_force(EngineStatus::Idle);
         }
+    }
+
+    /// The user signed out on purpose: stop recording, because nothing would upload.
+    async fn handle_signed_out(&mut self) {
+        if self.desired_recording_state() != PersistedRecordingState::Recording {
+            return; // already stopped by the user; a later sign-in must not start it
+        }
+        info!("Signed out; recording stops until the next sign-in");
+        // Before the stop, which can hang and restart the process (PDOOM-1971).
+        write_recording_state(PersistedRecordingState::SignedOut);
+        self.stopped_by_sign_out = true;
+        if let Err(e) = self.stop_recording().await {
+            error!("Failed to stop recording after sign-out: {}", e);
+        }
+        // It gives up before it stops OBS if it cannot save the input events (a full disk). The
+        // user was told that recording stops, so stop it without them.
+        if self.current_session.is_some() {
+            let stopped = obs_call_with_watchdog(
+                || tokio::task::block_in_place(|| self.capture_ctx.stop_recording()),
+                "sign-out: stop_recording",
+            );
+            if let Err(e) = stopped {
+                error!("Recording could not be stopped after sign-out: {}", e);
+                self.send_status_force(EngineStatus::Error(format!(
+                    "Recording could not be stopped: {}",
+                    e
+                )));
+                return;
+            }
+            self.clear_session();
+        }
+        self.reset_segment_timer();
+        self.send_status_force(EngineStatus::SignInRequired);
+    }
+
+    /// Forget the session after its OBS output has stopped.
+    fn clear_session(&mut self) {
+        self.current_session = None;
+        self.recording_start_ns = None;
+        self.main_session_id = None;
+        self.segment_index = 0;
+        self.is_paused = false;
+        self.idle_paused = false;
+        // Never strand the dead-capture flag across a manual stop or a suspend/resume restart
+        // (it must only ever describe the CURRENT recording's pause).
+        self.capture_dead_paused = false;
+        self.pending_app_switch = None;
+        self.segment_timer = None;
+        self.clear_capture_watchdog();
+        self.clear_pending_input_transition();
+        self.last_emitted_context = None;
+
+        // Clear the original display since we're no longer recording
+        self.display_monitor.clear_original_display();
     }
 
     /// Whether recording should be running: the state from the last run, or
@@ -5870,23 +6024,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             }
         }
 
-        self.current_session = None;
-        self.recording_start_ns = None;
-        self.main_session_id = None;
-        self.segment_index = 0;
-        self.is_paused = false;
-        self.idle_paused = false;
-        // Never strand the dead-capture flag across a manual stop or a suspend/resume restart
-        // (it must only ever describe the CURRENT recording's pause).
-        self.capture_dead_paused = false;
-        self.pending_app_switch = None;
-        self.segment_timer = None;
-        self.clear_capture_watchdog();
-        self.clear_pending_input_transition();
-        self.last_emitted_context = None;
-
-        // Clear the original display since we're no longer recording
-        self.display_monitor.clear_original_display();
+        self.clear_session();
 
         self.send_status_force(EngineStatus::Idle);
 
@@ -6924,6 +7062,39 @@ pub fn create_engine_channels() -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_the_recording_state_waits_for_a_blocked_file() {
+        let dir = std::env::temp_dir().join(format!("cc-state-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("recording_state");
+        // A directory in its place makes the write fail.
+        std::fs::create_dir_all(&path).unwrap();
+        let state = PersistedRecordingState::SignedOut;
+        assert!(write_recording_state_to(&path, state).is_err());
+        let blocked = path.clone();
+        let unblock = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            std::fs::remove_dir(blocked).unwrap();
+        });
+        write_recording_state_to(&path, state).unwrap();
+        unblock.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "signed_out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn signing_in_resumes_what_signing_out_stopped_but_not_a_stop() {
+        use PersistedRecordingState::{Recording, SignedOut, Stopped};
+        assert!(sign_in_starts_recording(SignedOut, false, false)); // after a restart
+        assert!(sign_in_starts_recording(Recording, true, false)); // the first sign-in
+        // "signed_out" could not be saved, so the file has the old state or is empty.
+        assert!(sign_in_starts_recording(Recording, false, true));
+        assert!(sign_in_starts_recording(Stopped, false, true));
+        // The user's own Stop, and the "signed in" that every start sends.
+        assert!(!sign_in_starts_recording(Stopped, false, false));
+        assert!(!sign_in_starts_recording(Stopped, true, false));
+        assert!(!sign_in_starts_recording(Recording, false, false));
+    }
 
     // Startup capture watchdog decisions (PDOOM-1782). Pure functions only: arming the real
     // watchdog in a test would spawn a thread that restarts the installed agent after 60s.

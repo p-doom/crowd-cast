@@ -178,6 +178,20 @@ impl AuthManager {
             .map(|p| p.data_dir().join("auth.json"))
     }
 
+    /// Drop a login that a sign-out could not delete, for example because a virus scanner held the
+    /// file. Otherwise the next start would be signed in, and record, against the user's wish.
+    /// A login newer than the sign-out is a new sign-in and stays.
+    pub fn drop_login_from_before(&mut self, signed_out_at: std::time::SystemTime) {
+        let saved_at = self
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        if saved_at.is_some_and(|saved_at| saved_at < signed_out_at) {
+            warn!("Found a login from before the last sign-out; deleting it");
+            self.logout();
+        }
+    }
+
     /// Whether the user is signed in with a login Google still accepts, as far as we know.
     pub fn is_authenticated(&self) -> bool {
         self.state.is_some() && !self.login_rejected
@@ -197,12 +211,15 @@ impl AuthManager {
     }
 
     /// Get a valid ID token, refreshing if necessary.
-    /// Returns None if not authenticated or refresh fails.
-    pub async fn get_valid_token(&mut self) -> Option<String> {
+    /// None if signed out, which includes a login Google no longer accepts. An error if the
+    /// refresh failed for a reason that may pass, such as no internet.
+    pub async fn get_valid_token(&mut self) -> Result<Option<String>> {
         if self.login_rejected {
-            return None;
+            return Ok(None);
         }
-        let state = self.state.as_ref()?;
+        let Some(state) = self.state.as_ref() else {
+            return Ok(None);
+        };
 
         // Use the token unless it expires within 5 minutes. An unreadable expiry counts as
         // expired: a refresh repairs it.
@@ -210,17 +227,26 @@ impl AuthManager {
         if chrono::DateTime::parse_from_rfc3339(&state.token_expiry)
             .is_ok_and(|expiry| expiry > chrono::Utc::now() + buffer)
         {
-            return Some(state.id_token.clone());
+            return Ok(Some(state.id_token.clone()));
         }
 
         // Token expired or expiring soon — refresh
         info!("ID token expiring soon, refreshing...");
         match self.refresh_token().await {
-            Ok(()) => self.state.as_ref().map(|s| s.id_token.clone()),
-            Err(e) => {
-                warn!("Token refresh failed: {}", e);
-                None
+            Ok(()) => Ok(self.state.as_ref().map(|s| s.id_token.clone())),
+            Err(e) if self.login_rejected => {
+                warn!("Google no longer accepts the saved login: {:#}", e);
+                Ok(None)
             }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The server did not accept this token although it has not expired by our clock, which may be
+    /// wrong. Get a new one next time.
+    pub fn distrust_token(&mut self, token: &str) {
+        if let Some(state) = self.state.as_mut().filter(|s| s.id_token == token) {
+            state.token_expiry = chrono::DateTime::UNIX_EPOCH.to_rfc3339();
         }
     }
 
@@ -519,7 +545,11 @@ async fn run_sign_in(
         if !attempt.is_newest() {
             return Err(SignInSuperseded.into());
         }
-        auth.lock().await.complete_sign_in(tokens)
+        let mut mgr = auth.lock().await;
+        let state = mgr.complete_sign_in(tokens)?;
+        // Still under the lock: whoever gets the new token must also see the new sign-in.
+        crate::upload::refusal::record_signed_in();
+        Ok(state)
     }
     .await;
     respond(&mut browser, &result_page(&result)).await;
@@ -1040,6 +1070,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_token_the_server_refused_is_replaced() {
+        let dir = TempAuth::new();
+        let body = format!(r#"{{"id_token":"{}","expires_in":3600}}"#, id_token("new"));
+        let mut mgr = dir.manager(&fake_google("200 OK", body).await);
+        mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
+        mgr.distrust_token("some older token");
+        assert_eq!(mgr.get_valid_token().await.unwrap(), Some(id_token("a")));
+        mgr.distrust_token(&id_token("a"));
+        assert_eq!(mgr.get_valid_token().await.unwrap(), Some(id_token("new")));
+    }
+
+    #[test]
+    fn a_login_left_over_from_a_sign_out_is_dropped() {
+        let dir = TempAuth::new();
+        let mut mgr = dir.manager("unused");
+        mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
+        let saved_at = std::fs::metadata(dir.path()).unwrap().modified().unwrap();
+        let second = Duration::from_secs(1);
+        // Signed in again after the sign-out, and restarted before the engine heard of it.
+        mgr.drop_login_from_before(saved_at - second);
+        assert!(mgr.is_authenticated());
+        mgr.drop_login_from_before(saved_at + second);
+        assert!(!mgr.is_authenticated());
+        assert!(!dir.path().exists());
+    }
+
+    #[tokio::test]
     async fn a_refresh_during_a_sign_out_does_not_store_the_login_again() {
         let dir = TempAuth::new();
         let body = format!(r#"{{"id_token":"{}","expires_in":3600}}"#, id_token("a"));
@@ -1104,11 +1161,11 @@ mod tests {
         let mut mgr = dir.manager(&url);
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         expire(&mut mgr);
-        assert!(mgr.get_valid_token().await.is_none());
+        assert!(mgr.get_valid_token().await.unwrap().is_none());
         assert!(!mgr.is_authenticated());
         assert_eq!(mgr.email(), None);
         mgr.complete_sign_in(tokens("a", Some("r2"))).unwrap();
-        assert!(mgr.get_valid_token().await.is_some());
+        assert!(mgr.get_valid_token().await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -1118,7 +1175,7 @@ mod tests {
         let mut mgr = dir.manager(&url);
         mgr.complete_sign_in(tokens("a", Some("r1"))).unwrap();
         expire(&mut mgr);
-        assert!(mgr.get_valid_token().await.is_none());
+        assert!(mgr.get_valid_token().await.is_err());
         assert!(mgr.is_authenticated());
     }
 
@@ -1131,7 +1188,7 @@ mod tests {
         mgr.state.as_mut().unwrap().token_expiry = "not a date".to_string();
         assert!(mgr.is_stored());
         mgr.path = Some(dir.0.join("missing-file").join("\0"));
-        assert!(mgr.get_valid_token().await.is_some());
+        assert!(mgr.get_valid_token().await.unwrap().is_some());
         assert!(!mgr.is_stored());
     }
 

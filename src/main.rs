@@ -939,7 +939,11 @@ fn reconcile_start_on_login(config: &mut Config) {
 fn new_auth_manager() -> Option<auth::AuthManager> {
     let client_id = option_env!("CROWD_CAST_GOOGLE_CLIENT_ID")?;
     let client_secret = option_env!("CROWD_CAST_GOOGLE_CLIENT_SECRET").unwrap_or("");
-    Some(auth::AuthManager::new(client_id, client_secret))
+    let mut mgr = auth::AuthManager::new(client_id, client_secret);
+    if let Some(at) = sync::signed_out_at() {
+        mgr.drop_login_from_before(at);
+    }
+    Some(mgr)
 }
 
 /// Whether recording must wait for a sign-in after setup. Only for a first-time setup: the

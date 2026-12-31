@@ -3,7 +3,8 @@
 mod engine;
 
 pub use engine::{
-    create_engine_channels, startup_capture_setup_completed, StartupCaptureWatchdog, SyncEngine,
+    create_engine_channels, signed_out_at, startup_capture_setup_completed, StartupCaptureWatchdog,
+    SyncEngine,
 };
 #[cfg(target_os = "windows")]
 pub(crate) use engine::migrate_legacy_recordings_dir;
@@ -45,11 +46,14 @@ pub enum EngineCommand {
     /// Windows: the session was unlocked.
     #[cfg(target_os = "windows")]
     SessionUnlocked,
-    /// The user signed in with Google
+    /// The user is signed in with Google. Also sent once at startup, so it must be harmless when
+    /// nothing changed.
     SignedIn {
         /// Whether the login is saved and survives a restart
         stored: bool,
     },
+    /// The user chose to sign out: stop recording until they sign in again
+    SignedOut,
     /// Shutdown the engine
     Shutdown,
 }
