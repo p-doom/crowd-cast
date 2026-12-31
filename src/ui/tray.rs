@@ -248,6 +248,8 @@ pub struct TrayApp {
     auth_runtime: Option<std::sync::Arc<tokio::runtime::Runtime>>,
     // Cached display state for auth
     auth_display: AuthDisplay,
+    /// A sign-in was running when the loop last looked.
+    signing_in: bool,
 }
 
 impl TrayApp {
@@ -290,6 +292,7 @@ impl TrayApp {
             auth,
             auth_runtime,
             auth_display,
+            signing_in: false,
         })
     }
 
@@ -485,12 +488,13 @@ impl TrayApp {
 
             // Signed in, signed out, or Google rejected the saved login.
             if crate::auth::take_auth_changed() {
-                self.update_auth_display();
-                self.refresh_display();
-                if self.auth_display.signed_in {
-                    let stored = self.auth_display.stored;
-                    if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedIn { stored }) {
-                        error!("Failed to tell the engine about the sign-in: {}", e);
+                if self.update_auth_display() {
+                    self.refresh_display();
+                    if self.auth_display.signed_in {
+                        let stored = self.auth_display.stored;
+                        if let Err(e) = self.cmd_tx.try_send(EngineCommand::SignedIn { stored }) {
+                            error!("Failed to tell the engine about the sign-in: {}", e);
+                        }
                     }
                 }
             }
@@ -509,6 +513,12 @@ impl TrayApp {
                     self.updater.check_for_updates_in_background();
                 }
                 self.last_update_check = std::time::Instant::now();
+            }
+
+            let signing_in = crate::auth::sign_in_in_progress();
+            if signing_in != self.signing_in {
+                self.signing_in = signing_in;
+                self.update_updater_busy();
             }
 
             // Handle deferred auto-update install requests.
@@ -538,8 +548,10 @@ impl TrayApp {
 
             // On macOS, Sparkle terminates (and relaunches) the app for us, so we
             // only need a clean stop while recording; otherwise just clear it.
+            // Not during a sign-in; the request stays pending until it ends.
             #[cfg(not(target_os = "windows"))]
             match prepare_action {
+                _ if self.signing_in => {}
                 PrepareForUpdateAction::SendCommand => {
                     info!("Auto-update requested a clean stop before install");
                     // Mark as intentional so main exits with 0 (no KeepAlive restart)
@@ -585,8 +597,7 @@ impl TrayApp {
     fn update_status(&mut self, status: &EngineStatus) {
         self.last_status = Some(status.clone());
 
-        self.updater
-            .set_busy(status_blocks_immediate_update(status));
+        self.update_updater_busy();
 
         self.refresh_display();
 
@@ -606,12 +617,25 @@ impl TrayApp {
         );
     }
 
-    /// Refresh the cached auth display from the auth manager.
-    fn update_auth_display(&mut self) {
-        match compute_auth_display(&self.auth) {
-            Some(display) => self.auth_display = display,
-            None => crate::auth::mark_auth_changed(), // locked right now; look again next round
-        }
+    /// Refresh the cached auth display from the auth manager. False if that is locked right now:
+    /// the cached state may be outdated, and the tray loop looks again next round.
+    fn update_auth_display(&mut self) -> bool {
+        let Some(display) = compute_auth_display(&self.auth) else {
+            crate::auth::mark_auth_changed();
+            return false;
+        };
+        self.auth_display = display;
+        true
+    }
+
+    /// Tell the updater whether it must wait: for the recording, or for a sign-in, which the
+    /// restart after an update would kill.
+    fn update_updater_busy(&self) {
+        let status_blocks = self
+            .last_status
+            .as_ref()
+            .is_some_and(status_blocks_immediate_update);
+        self.updater.set_busy(status_blocks || self.signing_in);
     }
 
     /// The menu item was clicked: sign out or in, whichever its label said. Both run on a
@@ -658,7 +682,11 @@ impl TrayApp {
                     text,
                     "Try Again",
                     "Later",
-                    move || start_sign_in_unless_done(auth, rt),
+                    move |try_again| {
+                        if try_again {
+                            start_sign_in_unless_done(auth, rt);
+                        }
+                    },
                 );
             }
         }
