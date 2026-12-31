@@ -605,7 +605,10 @@ impl TrayApp {
             Err(e) if e.is::<crate::auth::SignInSuperseded>() => {
                 info!("Sign-in stopped: {}", e)
             }
-            Err(e) => error!("Sign-in failed: {:#}", e),
+            Err(e) => {
+                error!("Sign-in failed: {:#}", e);
+                super::notifications::show_sign_in_failed_notification();
+            }
         });
     }
 

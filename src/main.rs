@@ -955,7 +955,9 @@ fn prompt_post_setup_signin(
         // The tray notices the new state by itself (auth::take_auth_changed).
         match rt.block_on(auth::sign_in(&auth_manager)) {
             Ok(state) => info!("Post-setup sign-in successful: {}", state.email),
+            Err(e) if e.is::<auth::SignInSuperseded>() => info!("Sign-in stopped: {}", e),
             Err(e) => {
+                ui::notifications::show_sign_in_failed_notification();
                 error!(
                     "Post-setup sign-in failed: {} (you can sign in later from the tray menu)",
                     e
