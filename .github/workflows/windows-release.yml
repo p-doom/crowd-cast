@@ -112,6 +112,8 @@ jobs:
           # wires WinSparkle when this is non-empty) — the test build never self-updates.
           CROWD_CAST_APPCAST_URL: ${{ github.event.inputs.channel == 'dev' && '' || 'https://crowd-cast-bucket.s3.amazonaws.com/appcast-win.xml' }}
           CROWD_CAST_ED_PUBLIC_KEY: ${{ secrets.CROWD_CAST_ED_PUBLIC_KEY }}
+          # dev: upload clips to uploads/TEST_VERSION/, as the Linux dev build does. Empty = off.
+          CROWD_CAST_UPLOAD_TEST: ${{ github.event.inputs.channel == 'dev' && '1' || '' }}
           # Auto build number → comparable version = {marketing}.{run_number}
           CROWD_CAST_VERSION_BASE: ${{ steps.ver.outputs.marketing }}
           CROWD_CAST_BUILD_NUMBER: ${{ steps.ver.outputs.build }}
