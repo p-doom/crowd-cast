@@ -4332,6 +4332,11 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     let _permit = semaphore.acquire().await.expect("semaphore closed");
 
                     let result = async {
+                        // Checked here, after waiting for the permit: a refusal that came in
+                        // meanwhile applies to every upload still in line.
+                        if !crate::upload::refusal::may_try() {
+                            return Err(crate::upload::refusal::UploadsHeld.into());
+                        }
                         uploader.upload(&segment.chunk).await?;
 
                         if delete_after_upload {
@@ -4367,7 +4372,14 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
             }
 
             loop {
-                let next_retry_at = retry_queue.peek().map(|entry| entry.next_attempt_at);
+                // While the server refuses the account, nothing is worth retrying before the next
+                // time we may ask.
+                let next_retry_at = retry_queue.peek().map(|entry| {
+                    match crate::upload::refusal::held_for() {
+                        Some(wait) => entry.next_attempt_at.max(Instant::now() + wait),
+                        None => entry.next_attempt_at,
+                    }
+                });
 
                 tokio::select! {
                     // Branch 1: New segments from the graduation buffer
@@ -4435,15 +4447,17 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 info!("Successfully uploaded segment {}", chunk_id);
                                 remove_pending_upload(&chunk_id);
                             }
-                            Err(e) => {
-                                let attempt = attempts + 1;
-                                error!(
-                                    "Failed to upload segment {}: {:#} (attempt {}, retry queue: {})",
-                                    chunk_id, e, attempt, retry_queue.len()
-                                );
+                            // The server refuses the account, not this segment. Keep it due, so
+                            // it goes as soon as uploads are released, and don't count an attempt.
+                            // Linux still gives up two hours after the first failure.
+                            Err(e)
+                                if e.is::<crate::upload::refusal::UploadsHeld>()
+                                    || e.is::<crate::upload::refusal::UploadRefused>() =>
+                            {
                                 if let Some(refused) =
                                     e.downcast_ref::<crate::upload::refusal::UploadRefused>()
                                 {
+                                    error!("Segment {} not accepted: {}", chunk_id, refused);
                                     if crate::upload::refusal::record_refused(refused) {
                                         let (title, text) = refused.notification();
                                         crate::ui::notifications::show_message_notification(
@@ -4451,11 +4465,31 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                         );
                                     }
                                 }
+                                let now = Instant::now();
+                                sequence = sequence.wrapping_add(1);
+                                retry_queue.push(RetryEntry {
+                                    next_attempt_at: now,
+                                    sequence,
+                                    item: RetryItem {
+                                        segment,
+                                        attempts,
+                                        first_failed_at,
+                                        next_attempt_at: now,
+                                    },
+                                });
+                            }
+                            Err(e) => {
+                                let attempt = attempts + 1;
+                                error!(
+                                    "Failed to upload segment {}: {:#} (attempt {}, retry queue: {})",
+                                    chunk_id, e, attempt, retry_queue.len()
+                                );
                                 let mut delay = backoff_for_attempt(attempt);
                                 delay = delay.mul_f64(jitter_multiplier(&chunk_id, attempt));
                                 if delay > MAX_RETRY_BACKOFF {
                                     delay = MAX_RETRY_BACKOFF;
                                 }
+                                crate::upload::refusal::record_no_answer(delay);
                                 let now = Instant::now();
                                 let retry_item = RetryItem {
                                     segment,
@@ -4471,6 +4505,21 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 });
                             }
                         }
+                    }
+
+                    // The account is accepted again (or the user signed in): everything that
+                    // waited goes now, not after its own backoff.
+                    _ = crate::upload::refusal::released() => {
+                        info!("Uploads released, {} segment(s) waiting", retry_queue.len());
+                        let now = Instant::now();
+                        retry_queue = retry_queue
+                            .into_iter()
+                            .map(|mut entry| {
+                                entry.next_attempt_at = now;
+                                entry.item.next_attempt_at = now;
+                                entry
+                            })
+                            .collect();
                     }
 
                     // Branch 3: Retry timer fires
@@ -4489,7 +4538,15 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                         if uploads_paused.load(AtomicOrdering::SeqCst) {
                             continue;
                         }
-                        while retry_queue.peek().map(|entry| entry.next_attempt_at <= now).unwrap_or(false) {
+                        // While refused, send a single segment to ask with.
+                        let held = crate::upload::refusal::held_for();
+                        if held.is_some_and(|wait| !wait.is_zero()) {
+                            continue;
+                        }
+                        let mut allowed = if held.is_some() { 1 } else { usize::MAX };
+                        while allowed > 0
+                            && retry_queue.peek().map(|entry| entry.next_attempt_at <= now).unwrap_or(false)
+                        {
                             let entry = retry_queue.pop().expect("retry queue peeked");
                             let mut item = entry.item;
                             let chunk_id = item.segment.chunk.chunk_id.clone();
@@ -4537,6 +4594,7 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                                 continue;
                             }
 
+                            allowed -= 1;
                             info!(
                                 "Retrying upload for segment {} (attempt {})",
                                 chunk_id,
@@ -4591,10 +4649,11 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     // Give startup (segment recovery, capture init) a head start.
                     tokio::time::sleep(std::time::Duration::from_secs(120)).await;
                     loop {
-                        if !paused.load(AtomicOrdering::SeqCst) {
-                            shipper.run_once().await;
+                        let mut wait = 300;
+                        if !paused.load(AtomicOrdering::SeqCst) && !shipper.run_once().await {
+                            wait = crate::upload::refusal::ASK_AGAIN_SECS as u64;
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                     }
                 });
             }
