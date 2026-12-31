@@ -1038,6 +1038,18 @@ where
 /// Windows output-stop sites, see [`obs_stop_watchdog`]).
 const OBS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Shortest time armed for a segment that is already full when recording resumes, so the output
+/// encodes some frames between the resume and the rotation's stop.
+const MIN_SEGMENT_TIME_LEFT: Duration = Duration::from_secs(1);
+
+/// Recording time a segment has left before it is rotated. `recorded` is what it already holds
+/// without pauses; `None` (OBS gave no frame time) falls back to the full duration.
+fn segment_time_left(duration: Duration, recorded: Option<Duration>) -> Duration {
+    duration
+        .saturating_sub(recorded.unwrap_or(Duration::ZERO))
+        .max(MIN_SEGMENT_TIME_LEFT)
+}
+
 /// Watchdog `(timeout, warn_after)` for the output-stop call sites (segment rotation and
 /// `stop_recording`). Windows: 15s with a warning at 5s. A Windows stop finishes only once the
 /// encoder has drained every frame queued before it, and a healthy stop's tail is close to the
@@ -2235,11 +2247,20 @@ unintended app video."
         let _ = self.status_tx.send(status);
     }
 
+    /// Arm (or, when paused or not recording, disarm) the segment rotation timer.
+    ///
+    /// Also called on every resume. A resume keeps writing to the same file, so only the time the
+    /// segment has left is armed. Arming the full duration made each pause extend the segment by
+    /// up to another 5 minutes. The recorded time excludes pauses, and is about zero right after
+    /// a start, which arms the full duration.
     fn reset_segment_timer(&mut self) {
         if self.segment_duration_secs > 0 && self.current_session.is_some() && !self.is_paused {
             let duration = Duration::from_secs(self.segment_duration_secs);
+            let recorded = self
+                .current_recording_elapsed_us()
+                .map(Duration::from_micros);
             self.segment_timer = Some(tokio::time::interval_at(
-                Instant::now() + duration,
+                Instant::now() + segment_time_left(duration, recorded),
                 duration,
             ));
         } else {
@@ -8224,6 +8245,53 @@ mod tests {
         assert_eq!(buffer.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    mod segment_time_left {
+        use super::super::{segment_time_left, MIN_SEGMENT_TIME_LEFT};
+        use std::time::Duration;
+
+        const FULL: Duration = Duration::from_secs(300);
+
+        #[test]
+        fn fresh_segment_gets_the_full_duration() {
+            assert_eq!(segment_time_left(FULL, Some(Duration::ZERO)), FULL);
+        }
+
+        #[test]
+        fn resume_gets_only_what_is_left() {
+            // Paused after 2:22 of recording: 2:38 left, not another 5:00.
+            assert_eq!(
+                segment_time_left(FULL, Some(Duration::from_secs(142))),
+                Duration::from_secs(158)
+            );
+        }
+
+        #[test]
+        fn many_pauses_still_add_up_to_one_duration() {
+            let mut recorded = Duration::ZERO;
+            for _ in 0..4 {
+                let stretch = Duration::from_secs(70);
+                assert!(stretch < segment_time_left(FULL, Some(recorded)));
+                recorded += stretch;
+            }
+            assert_eq!(recorded + segment_time_left(FULL, Some(recorded)), FULL);
+        }
+
+        #[test]
+        fn full_or_overfull_segment_rotates_almost_at_once() {
+            for secs in [299_500, 300_000, 4_000_000] {
+                assert_eq!(
+                    segment_time_left(FULL, Some(Duration::from_millis(secs))),
+                    MIN_SEGMENT_TIME_LEFT
+                );
+            }
+        }
+
+        #[test]
+        fn unknown_recorded_time_falls_back_to_the_full_duration() {
+            assert_eq!(segment_time_left(FULL, None), FULL);
+        }
     }
 
     // #146: the output-stop watchdog. Windows waits 15s and warns at 5s; every other platform
