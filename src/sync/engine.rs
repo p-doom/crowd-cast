@@ -7050,38 +7050,6 @@ mod tests {
         }
 
         #[test]
-    fn screen_share_pauses_only_after_the_grace_period() {
-        let act = |ready, waited| screen_share_action(ready, false, false, waited, None);
-        assert_eq!(act(false, Duration::from_secs(1)), ScreenShareAction::Nothing);
-        assert_eq!(act(false, SCREEN_SHARE_GRACE), ScreenShareAction::Pause);
-        assert_eq!(act(true, Duration::ZERO), ScreenShareAction::Nothing);
-    }
-
-    #[test]
-    fn screen_share_resumes_its_own_pause_only() {
-        let act = |ready, own| screen_share_action(ready, true, own, Duration::ZERO, None);
-        assert_eq!(act(true, true), ScreenShareAction::Resume);
-        assert_eq!(act(true, false), ScreenShareAction::Nothing);
-        assert_eq!(act(false, false), ScreenShareAction::Nothing);
-    }
-
-    #[test]
-    fn screen_share_reminder_repeats_after_the_interval() {
-        let act = |since| screen_share_action(false, true, true, SCREEN_SHARE_GRACE, since);
-        assert_eq!(act(Some(Duration::from_secs(60))), ScreenShareAction::Nothing);
-        assert_eq!(act(Some(SCREEN_SHARE_REMINDER)), ScreenShareAction::Remind);
-    }
-
-    #[test]
-    fn restore_token_is_saved_when_it_changes() {
-        assert_eq!(restore_token_to_save(None, Some("a")), Some("a"));
-        assert_eq!(restore_token_to_save(Some("a"), Some("b")), Some("b"));
-        assert_eq!(restore_token_to_save(Some("a"), Some("a")), None);
-        assert_eq!(restore_token_to_save(Some("a"), Some("")), None);
-        assert_eq!(restore_token_to_save(Some("a"), None), None);
-    }
-
-    #[test]
         fn limit_matches_the_tick_count() {
             assert_eq!(STARTUP_SETUP_STALL_LIMIT, TICK * LIMIT_TICKS as u32);
         }
@@ -8533,5 +8501,42 @@ mod metadata_dimension_tests {
             metadata_dimensions((2560, 1440), (0, 0), true),
             ((2560, 1440), (2560, 1440))
         );
+    }
+}
+
+#[cfg(test)]
+mod screen_share_tests {
+    use super::*;
+
+    #[test]
+    fn screen_share_pauses_only_after_the_grace_period() {
+        let act = |ready, waited| screen_share_action(ready, false, false, waited, None);
+        assert_eq!(act(false, Duration::from_secs(1)), ScreenShareAction::Nothing);
+        assert_eq!(act(false, SCREEN_SHARE_GRACE), ScreenShareAction::Pause);
+        assert_eq!(act(true, Duration::ZERO), ScreenShareAction::Nothing);
+    }
+
+    #[test]
+    fn screen_share_resumes_its_own_pause_only() {
+        let act = |ready, own| screen_share_action(ready, true, own, Duration::ZERO, None);
+        assert_eq!(act(true, true), ScreenShareAction::Resume);
+        assert_eq!(act(true, false), ScreenShareAction::Nothing);
+        assert_eq!(act(false, false), ScreenShareAction::Nothing);
+    }
+
+    #[test]
+    fn screen_share_reminder_repeats_after_the_interval() {
+        let act = |since| screen_share_action(false, true, true, SCREEN_SHARE_GRACE, since);
+        assert_eq!(act(Some(Duration::from_secs(60))), ScreenShareAction::Nothing);
+        assert_eq!(act(Some(SCREEN_SHARE_REMINDER)), ScreenShareAction::Remind);
+    }
+
+    #[test]
+    fn restore_token_is_saved_when_it_changes() {
+        assert_eq!(restore_token_to_save(None, Some("a")), Some("a"));
+        assert_eq!(restore_token_to_save(Some("a"), Some("b")), Some("b"));
+        assert_eq!(restore_token_to_save(Some("a"), Some("a")), None);
+        assert_eq!(restore_token_to_save(Some("a"), Some("")), None);
+        assert_eq!(restore_token_to_save(Some("a"), None), None);
     }
 }
