@@ -663,7 +663,8 @@ fn main() -> Result<()> {
     // Linux/Wayland display capture: the first launch shows the portal monitor picker (a bare
     // slurp crosshair on wlroots/sway). Read back and persist its restore token under the
     // reserved display key so later launches restore the same output silently — no picker.
-    // No-op once a token exists, and skipped on X11 (no portal, so the token never appears).
+    // No-op once a token exists (the engine saves later ones, see `save_new_restore_token`), and
+    // skipped on X11 (no portal, so the token never appears).
     #[cfg(target_os = "linux")]
     if target_apps.is_empty() && capture::is_wayland_session() {
         use std::time::{Duration, Instant};

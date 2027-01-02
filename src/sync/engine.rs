@@ -1384,6 +1384,56 @@ fn is_wayland_session() -> bool {
             .unwrap_or(false)
 }
 
+/// Linux: how long a full-screen recording may run without a picture before it is paused.
+#[cfg(any(target_os = "linux", test))]
+const SCREEN_SHARE_GRACE: Duration = Duration::from_secs(5);
+
+/// Linux: how often to repeat the "choose a screen" notification while nothing is captured.
+#[cfg(any(target_os = "linux", test))]
+const SCREEN_SHARE_REMINDER: Duration = Duration::from_secs(10 * 60);
+
+/// What to do about a full-screen Wayland recording, given whether its source has a picture.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ScreenShareAction {
+    Nothing,
+    Pause,
+    Remind,
+    Resume,
+}
+
+/// `waited`: how long the source has had no picture. `since_notice`: time since the last
+/// notification. An idle pause (`paused` without `paused_for_share`) is left to its owner.
+#[cfg(any(target_os = "linux", test))]
+fn screen_share_action(
+    ready: bool,
+    paused: bool,
+    paused_for_share: bool,
+    waited: Duration,
+    since_notice: Option<Duration>,
+) -> ScreenShareAction {
+    if paused_for_share {
+        if ready {
+            return ScreenShareAction::Resume;
+        }
+        return match since_notice {
+            Some(since) if since < SCREEN_SHARE_REMINDER => ScreenShareAction::Nothing,
+            _ => ScreenShareAction::Remind,
+        };
+    }
+    if !paused && !ready && waited >= SCREEN_SHARE_GRACE {
+        return ScreenShareAction::Pause;
+    }
+    ScreenShareAction::Nothing
+}
+
+/// The portal restore token to store, if `current` is a new one. Tokens are single-use: the
+/// portal can hand out a different one on every start, and the old one then stops working.
+#[cfg(any(target_os = "linux", test))]
+fn restore_token_to_save<'a>(saved: Option<&str>, current: Option<&'a str>) -> Option<&'a str> {
+    current.filter(|token| !token.is_empty() && Some(*token) != saved)
+}
+
 fn read_recording_state() -> Option<PersistedRecordingState> {
     let path = recording_state_path()?;
     let content = std::fs::read_to_string(&path).ok()?;
@@ -1851,8 +1901,9 @@ pub struct SyncEngine {
     /// window-less (PDOOM-1274/913). Distinct from `idle_paused` on purpose: an idle pause is
     /// resumed by user input (`resume_from_idle`), but a dead-capture pause must resume ONLY
     /// when the source is ready again (the watchdog's Ok(true) tick) — input while the app is
-    /// window-less must not un-pause into black video. Not cfg-gated: Linux simply never sets
-    /// it (its dead-source handling stops recording via `capture_lost` instead).
+    /// window-less must not un-pause into black video. On Linux it is set only for full-screen
+    /// Wayland recording without a picture (`check_screen_share`); a source that dies while
+    /// recording stops it via `capture_lost` instead.
     capture_dead_paused: bool,
     /// Idle timeout duration (cached from config, Duration::ZERO means disabled)
     idle_timeout: Duration,
@@ -1984,6 +2035,12 @@ pub struct SyncEngine {
     /// session must be re-established).
     #[cfg(target_os = "linux")]
     capture_lost: bool,
+    /// Linux: since when a full-screen recording has had no picture (share window unanswered).
+    #[cfg(target_os = "linux")]
+    screen_share_missing_since: Option<Instant>,
+    /// Linux: when the "choose a screen" notification was last shown.
+    #[cfg(target_os = "linux")]
+    screen_share_noticed_at: Option<Instant>,
     /// Linux: when the active source first started reporting "not ready" mid-recording,
     /// used to debounce transient blips before declaring the capture lost.
     #[cfg(target_os = "linux")]
@@ -2177,6 +2234,10 @@ unintended app video."
             capture_loss_since: None,
             #[cfg(target_os = "linux")]
             capture_was_ready: false,
+            #[cfg(target_os = "linux")]
+            screen_share_missing_since: None,
+            #[cfg(target_os = "linux")]
+            screen_share_noticed_at: None,
             #[cfg(target_os = "linux")]
             last_alive_target: None,
             display_resolution,
@@ -5062,7 +5123,11 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                     self.check_low_disk_space();
                     self.log_source_resolution_changes();
                     #[cfg(target_os = "linux")]
-                    self.check_capture_alive().await;
+                    {
+                        self.save_new_restore_token();
+                        self.check_capture_alive().await;
+                        self.check_screen_share().await;
+                    }
                 }
 
                 // Apply a queued app-driven capture source switch
@@ -6120,6 +6185,116 @@ spilled {} event(s) into the recording buffer to avoid data loss ({} spilled thi
                 show_restart_mac_alert();
             }
         }
+    }
+
+    /// Linux/Wayland full-screen capture: store the portal restore token whenever it changes.
+    /// It used to be saved only once, so after one failed or cancelled start the portal asked
+    /// for a screen on every launch, and an unanswered question meant black video.
+    #[cfg(target_os = "linux")]
+    fn save_new_restore_token(&mut self) {
+        if !is_wayland_session() || self.single_active_app_capture {
+            return;
+        }
+        let key = crate::capture::DISPLAY_CAPTURE_KEY;
+        let tokens = self.capture_ctx.collect_restore_tokens();
+        let saved = self.config.capture.restore_tokens.get(key);
+        let Some(token) = restore_token_to_save(
+            saved.map(String::as_str),
+            tokens.get(key).map(String::as_str),
+        ) else {
+            return;
+        };
+        let token = token.to_string();
+        self.config
+            .capture
+            .restore_tokens
+            .insert(key.to_string(), token.clone());
+        // Change only the token in the file: the tray also writes settings there.
+        let result = Config::load().and_then(|mut config| {
+            config
+                .capture
+                .restore_tokens
+                .insert(key.to_string(), token);
+            config.save()
+        });
+        match result {
+            Ok(()) => info!("Saved the new screen-share restore token"),
+            Err(e) => warn!("Failed to save the new screen-share restore token: {}", e),
+        }
+    }
+
+    /// Linux/Wayland full-screen capture: never record without a picture. The source reports
+    /// 0x0 until the participant answers the desktop's share window. If that takes longer than
+    /// `SCREEN_SHARE_GRACE`, pause and say what to do; resume as soon as the picture arrives.
+    #[cfg(target_os = "linux")]
+    async fn check_screen_share(&mut self) {
+        if !is_wayland_session()
+            || self.single_active_app_capture
+            || self.capture_lost
+            || self.current_session.is_none()
+        {
+            self.screen_share_missing_since = None;
+            self.screen_share_noticed_at = None;
+            return;
+        }
+
+        // Assume there is a picture if the query fails: never pause on a failed query.
+        let ready = self.capture_ctx.active_source_is_ready().unwrap_or(true);
+        let waited = if ready || (self.is_paused && !self.capture_dead_paused) {
+            self.screen_share_missing_since = None;
+            Duration::ZERO
+        } else {
+            self.screen_share_missing_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+        };
+
+        match screen_share_action(
+            ready,
+            self.is_paused,
+            self.capture_dead_paused,
+            waited,
+            self.screen_share_noticed_at.map(|at| at.elapsed()),
+        ) {
+            ScreenShareAction::Nothing => {}
+            ScreenShareAction::Pause => {
+                warn!("No picture from the screen share; pausing instead of recording black");
+                self.capture_dead_paused = true;
+                if !self.pause_recording() {
+                    // OBS refused the pause (PDOOM-1450); the next tick tries again.
+                    self.capture_dead_paused = false;
+                }
+                let notice_due = self
+                    .screen_share_noticed_at
+                    .map_or(true, |at| at.elapsed() >= SCREEN_SHARE_REMINDER);
+                if notice_due {
+                    self.notify_screen_share_missing().await;
+                }
+            }
+            ScreenShareAction::Remind => self.notify_screen_share_missing().await,
+            ScreenShareAction::Resume => {
+                info!("The screen share has a picture; resuming recording");
+                self.resume_recording();
+                if !self.is_paused {
+                    self.capture_dead_paused = false;
+                    self.screen_share_noticed_at = None;
+                    // No input was recorded while paused: do not idle-pause right away.
+                    self.last_recorded_action_time = Instant::now();
+                    self.reset_segment_timer();
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn notify_screen_share_missing(&mut self) {
+        self.screen_share_noticed_at = Some(Instant::now());
+        crate::ui::notify_linux::notify(
+            "crowd-cast: nothing is being recorded",
+            "Choose your screen in the screen-sharing window and click Share. If you do not \
+             see that window, quit crowd-cast and open it again.",
+        )
+        .await;
     }
 
     /// Linux: detect a capture source dying *mid-recording* (it was healthy, then stopped
@@ -8326,5 +8501,42 @@ mod metadata_dimension_tests {
             metadata_dimensions((2560, 1440), (0, 0), true),
             ((2560, 1440), (2560, 1440))
         );
+    }
+}
+
+#[cfg(test)]
+mod screen_share_tests {
+    use super::*;
+
+    #[test]
+    fn screen_share_pauses_only_after_the_grace_period() {
+        let act = |ready, waited| screen_share_action(ready, false, false, waited, None);
+        assert_eq!(act(false, Duration::from_secs(1)), ScreenShareAction::Nothing);
+        assert_eq!(act(false, SCREEN_SHARE_GRACE), ScreenShareAction::Pause);
+        assert_eq!(act(true, Duration::ZERO), ScreenShareAction::Nothing);
+    }
+
+    #[test]
+    fn screen_share_resumes_its_own_pause_only() {
+        let act = |ready, own| screen_share_action(ready, true, own, Duration::ZERO, None);
+        assert_eq!(act(true, true), ScreenShareAction::Resume);
+        assert_eq!(act(true, false), ScreenShareAction::Nothing);
+        assert_eq!(act(false, false), ScreenShareAction::Nothing);
+    }
+
+    #[test]
+    fn screen_share_reminder_repeats_after_the_interval() {
+        let act = |since| screen_share_action(false, true, true, SCREEN_SHARE_GRACE, since);
+        assert_eq!(act(Some(Duration::from_secs(60))), ScreenShareAction::Nothing);
+        assert_eq!(act(Some(SCREEN_SHARE_REMINDER)), ScreenShareAction::Remind);
+    }
+
+    #[test]
+    fn restore_token_is_saved_when_it_changes() {
+        assert_eq!(restore_token_to_save(None, Some("a")), Some("a"));
+        assert_eq!(restore_token_to_save(Some("a"), Some("b")), Some("b"));
+        assert_eq!(restore_token_to_save(Some("a"), Some("a")), None);
+        assert_eq!(restore_token_to_save(Some("a"), Some("")), None);
+        assert_eq!(restore_token_to_save(Some("a"), None), None);
     }
 }
